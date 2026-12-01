@@ -1,0 +1,228 @@
+"""Batch processing: walk an input folder, de-identify every DICOM file, write outputs and confidential logs."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import os
+import secrets
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+import pydicom
+
+from .core import Pseudonymizer, Profile, anonymize_dataset, quarantine_reason, rebuild_file_meta
+
+KEY_FILE_NAME = "_anonymizer_KEY_CONFIDENTIAL.txt"
+
+
+class UsageError(Exception):
+    """Invalid arguments or folder layout; nothing was written."""
+
+
+@dataclass
+class Summary:
+    found: int = 0
+    saved: int = 0
+    quarantined: int = 0
+    errors: int = 0
+    patients: int = 0
+    mapping_file: Path | None = None
+    audit_file: Path | None = None
+    quarantine_file: Path | None = None
+    quarantine_reasons: dict[str, int] = field(default_factory=dict)
+
+
+def is_dicom_file(path: Path) -> bool:
+    try:
+        with open(path, "rb") as f:
+            f.seek(128)
+            return f.read(4) == b"DICM"
+    except OSError:
+        return False
+
+
+def find_dicoms(root: Path) -> list[Path]:
+    """All files under ``root`` with the DICM preamble, sorted for a deterministic order."""
+    return sorted(p for p in root.rglob("*") if p.is_file() and is_dicom_file(p))
+
+
+def load_or_create_key(key_file: Path, log: Callable[[str], None]) -> bytes:
+    if key_file.exists():
+        try:
+            key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
+        except (ValueError, UnicodeDecodeError) as e:
+            raise UsageError(f"key file {key_file} is not a hex key: {type(e).__name__}") from None
+        if len(key) < 16:
+            raise UsageError(f"key file {key_file} is too short")
+        return key
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # owner-only where the OS supports it
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(key.hex() + "\n")
+    log(f"Created new key: {key_file}  (CONFIDENTIAL — keep it to get the same pseudonyms next time)")
+    return key
+
+
+def _inside(child: Path, parent: Path) -> bool:
+    return child == parent or parent in child.parents
+
+
+def _short(uid: str, n: int) -> str:
+    return hashlib.sha256(str(uid).encode()).hexdigest()[:n]
+
+
+def _int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def output_relpath(ds: pydicom.Dataset, anon_id: str) -> Path:
+    """Output path built only from de-identified values — no input file or folder names survive."""
+    study = _short(ds.get("StudyInstanceUID", "none"), 8)
+    series = f"{_int(ds.get('SeriesNumber')):04d}_{_short(ds.get('SeriesInstanceUID', 'none'), 6)}"
+    inst = f"{_int(ds.get('InstanceNumber')):05d}_{_short(ds.get('SOPInstanceUID', 'none'), 8)}.dcm"
+    return Path(anon_id) / f"study_{study}" / f"series_{series}" / inst
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run(
+    input_dir: str | Path,
+    output_dir: str | Path,
+    mapping_dir: str | Path | None,
+    profile: Profile,
+    prefix: str = "ANON",
+    key_file: str | Path | None = None,
+    legacy_ids: bool = False,
+    patient_id_source: str = "folder",
+    allow_secondary: bool = False,
+    write_mapping: bool = True,
+    log: Callable[[str], None] = print,
+) -> Summary:
+    """De-identify every DICOM file under ``input_dir`` into ``output_dir``.
+
+    Confidential files (key, mapping CSV, audit log, quarantine list) go to ``mapping_dir``
+    (default: parent of ``output_dir``), which must not be inside ``output_dir``.
+    """
+    inp = Path(input_dir).resolve()
+    out = Path(output_dir).resolve()
+    mdir = Path(mapping_dir).resolve() if mapping_dir else out.parent
+    if not inp.is_dir():
+        raise UsageError(f"input folder does not exist: {inp}")
+    if _inside(out, inp) or _inside(inp, out):
+        raise UsageError("input and output folders must not contain each other")
+    if _inside(mdir, out):
+        raise UsageError("mapping folder must be outside the output folder (it holds the re-identification key)")
+    if patient_id_source not in ("folder", "tag"):
+        raise UsageError(f"unknown patient id source: {patient_id_source}")
+    if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
+        raise UsageError("prefix must be alphanumeric (with _ or -)")
+
+    if out.exists() and any(out.iterdir()):
+        log(f"WARNING: output folder is not empty: {out} (files with the same pseudonymous path are overwritten)")
+    out.mkdir(parents=True, exist_ok=True)
+    mdir.mkdir(parents=True, exist_ok=True)
+    key = load_or_create_key(Path(key_file).resolve() if key_file else mdir / KEY_FILE_NAME, log)
+    pseudo = Pseudonymizer(key, prefix=prefix, legacy_ids=legacy_ids)
+
+    log(f"Input:   {inp}")
+    log(f"Output:  {out}")
+    log(f"Mapping: {mdir}")
+    log(f"Profile: {profile.method_text()}")
+    log(f"IDs:     {'legacy SHA-256 (v1-compatible)' if legacy_ids else 'keyed HMAC-SHA256'}")
+    log("Searching for DICOM files...")
+    files = find_dicoms(inp)
+    summary = Summary(found=len(files))
+    if not files:
+        log("No DICOM files found.")
+        return summary
+    log(f"Found {len(files)} files.")
+
+    patients: dict[str, dict] = {}
+    audit: list[dict] = []
+    quarantine: list[dict] = []
+    written: dict[Path, str] = {}
+
+    for i, path in enumerate(files, 1):
+        rel = path.relative_to(inp)
+        row = {"source": str(rel), "anon_id": "", "output": "", "hash_in": "", "hash_out": "", "status": "", "detail": ""}
+        try:
+            row["hash_in"] = sha256_file(path)
+            ds = pydicom.dcmread(path)
+            if patient_id_source == "folder" and len(rel.parts) > 1:
+                pid = rel.parts[0]
+            else:
+                pid = str(ds.get("PatientID", "") or "").strip()
+            anon_id = pseudo.patient_id(pid) if pid else ""
+            row["anon_id"] = anon_id
+            reason = quarantine_reason(ds, allow_secondary=allow_secondary) or ("" if pid else "no_patient_id")
+            if reason:
+                row.update(status="QUARANTINED", detail=reason)
+                quarantine.append({"source": str(rel), "reason": reason})
+                summary.quarantined += 1
+                summary.quarantine_reasons[reason] = summary.quarantine_reasons.get(reason, 0) + 1
+            else:
+                if pid not in patients:
+                    patients[pid] = {"anon_id": anon_id, "shift": pseudo.date_shift(pid) if profile.shift_dates else ""}
+                anonymize_dataset(ds, pid, pseudo, profile)
+                rebuild_file_meta(ds)
+                target_rel = output_relpath(ds, anon_id)
+                if target_rel in written and written[target_rel] != row["hash_in"]:
+                    raise RuntimeError(f"output collision with {written[target_rel]}")
+                target = out / target_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                ds.save_as(target, enforce_file_format=True)
+                written[target_rel] = row["hash_in"]
+                row.update(output=str(target_rel), hash_out=sha256_file(target), status="OK")
+                summary.saved += 1
+        except Exception as e:  # one bad file must not stop the batch; it is reported, never written
+            row.update(status="ERROR", detail=f"{type(e).__name__}: {e}")
+            summary.errors += 1
+            log(f"ERROR: file {i}: {type(e).__name__}")
+        audit.append(row)
+        log(f"Processing file {i}/{len(files)} ({int(i / len(files) * 100)}%)")
+
+    summary.patients = len(patients)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if write_mapping:
+        summary.mapping_file = mdir / f"_mapping_CONFIDENTIAL_{ts}.csv"
+        with open(summary.mapping_file, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["OriginalPatientID", "AnonymizedID", "DateShiftDays", "IdScheme"])
+            for pid, d in patients.items():
+                w.writerow([pid, d["anon_id"], d["shift"], "legacy-sha256" if legacy_ids else "hmac-sha256"])
+    summary.audit_file = mdir / f"_audit_log_CONFIDENTIAL_{ts}.csv"
+    with open(summary.audit_file, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(audit[0].keys()))
+        w.writeheader()
+        w.writerows(audit)
+    if quarantine:
+        summary.quarantine_file = mdir / f"_quarantine_review_CONFIDENTIAL_{ts}.csv"
+        with open(summary.quarantine_file, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["source", "reason"])
+            w.writeheader()
+            w.writerows(quarantine)
+
+    log("")
+    log(f"Done: {summary.saved}/{summary.found} files saved, {summary.patients} patients.")
+    if summary.quarantined:
+        log(f"Not saved, manual review needed: {summary.quarantined} files {summary.quarantine_reasons}")
+    if summary.errors:
+        log(f"Errors: {summary.errors} files (see audit log)")
+    if summary.mapping_file:
+        log(f"Patient mapping: {summary.mapping_file}")
+    log(f"Audit log:       {summary.audit_file}")
+    log("CONFIDENTIAL files above (and the key) — never share them together with the anonymized data.")
+    return summary
