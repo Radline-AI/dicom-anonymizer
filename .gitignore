@@ -1,0 +1,25 @@
+# Build artifacts (PyInstaller)
+dist/
+build/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Editor
+.vscode/
+
+# Confidential outputs of anonymize_dicom.py (pseudonymization key, audit) — never commit (D-002)
+_mapping_CONFIDENTIAL_*.csv
+_audit_log_*.csv
+_burned_in_review_*.txt
+
+# DICOM data — never commit; only synthetic test fixtures are allowed
+*.dcm
+*.DCM
+DICOMDIR
+!tests/fixtures/synthetic/**
