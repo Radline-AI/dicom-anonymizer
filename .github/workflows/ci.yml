@@ -15,8 +15,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.10", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install (from poetry.lock, without GUI)
@@ -31,8 +31,8 @@ jobs:
     needs: test
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install (from poetry.lock, with GUI and build tools)
@@ -55,7 +55,7 @@ jobs:
           test "$(find "$RUNNER_TEMP/syn/out" -name '*.dcm' | wc -l)" -eq 4
           ./dist/DICOM-Anonymizer.exe --version
       - name: Upload exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: DICOM-Anonymizer-Windows
           path: dist/DICOM-Anonymizer.exe
