@@ -236,3 +236,11 @@ def test_preamble_cleared():
     ds.preamble = b"SYNTHSURNAME".ljust(128, b"\x00")
     rebuild_file_meta(anon(ds))
     assert ds.preamble == b"\x00" * 128
+
+
+@pytest.mark.parametrize("profile_name,dates", [("research", None), ("basic", None), ("research", "remove")])
+def test_gate_contract_with_knee_measurement(profile_name, dates):
+    # knee-measurement's data gate accepts a file only if both hold (see its tests/test_data_gate.py)
+    ds = anon(mr_dataset(), make_profile(profile_name, dates))
+    assert ds.PatientIdentityRemoved == "YES"
+    assert "dicom-anonymizer 2." in ds.DeidentificationMethod
