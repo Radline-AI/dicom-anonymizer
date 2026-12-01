@@ -1,68 +1,113 @@
-# DICOM Anonymizer Pro
+# DICOM Anonymizer
 
-A desktop tool for batch anonymization of DICOM files. Strips patient-identifying data, remaps UIDs, and shifts dates — while preserving imaging data and clinically relevant attributes.
+Program do anonimizacji (pseudonimizacji) badań DICOM przed przekazaniem ich do projektu ArthroScan.
+Usuwa dane pacjenta, lekarzy i szpitala zgodnie z profilem **DICOM PS3.15 — Basic Application Level
+Confidentiality Profile**, zostawia obraz i parametry aparatu potrzebne do analizy.
 
-## Features
+## Dla osoby w szpitalu — krok po kroku
 
-- Removes all patient identifiers (name, ID, address, etc.)
-- Preserves `PatientSex` and `PatientAge`
-- Shifts dates by a random per-patient offset (±10 years)
-- Remaps all UIDs consistently within a study
-- Removes private tags
-- Detects burned-in annotations and warns
-- Simple GUI — no command line required
+1. Pobierz `DICOM-Anonymizer.exe` (Windows 10/11, bez instalacji) — od zespołu projektu albo z zakładki
+   *Actions → CI → artefakt DICOM-Anonymizer-Windows* w repozytorium.
+2. Przygotuj katalog wejściowy: **jeden podkatalog na pacjenta**, w środku dowolna struktura plików DICOM z PACS-a.
+   ```
+   wejscie\
+     PACJENT_001\   ← nazwa podkatalogu = identyfikator pacjenta (np. numer z PACS); nie trafia do wyniku
+       ...pliki DICOM...
+     PACJENT_002\
+   ```
+3. Uruchom `DICOM-Anonymizer.exe` (dwuklik) i wskaż:
+   - **input** — katalog wejściowy,
+   - **output** — nowy, pusty katalog na wynik (ten katalog przekazujesz dalej),
+   - **mapping-dir** — katalog na pliki **POUFNE** (klucz, tabela pacjentów, dziennik) — **inny niż output**
+     i niż katalog, który będzie przekazywany. Zostaje w szpitalu.
+   Resztę ustawień zostaw domyślnie. Kliknij **Start**.
+4. Na końcu program wypisze: ile plików zapisał, ile pominął do ręcznego przejrzenia i gdzie są pliki poufne.
+5. Przekazujesz **tylko katalog output**. Katalog mapping-dir zostaje u Ciebie.
 
-## Requirements
+### Co program robi z danymi
 
-- Windows 10/11 (64-bit)
-- No Python installation needed — runs as a standalone `.exe`
+| Dane | Co się dzieje |
+|---|---|
+| Imię i nazwisko, ID pacjenta | zastąpione pseudonimem `ANON_XXXXXXXXXX` (ten sam pacjent = ten sam pseudonim przy tym samym kluczu) |
+| Data urodzenia, adres, telefon, inne ID | usunięte |
+| Płeć, wiek | zachowane (wiek ≥ 90 lat zapisany jako 90) |
+| Daty badania | przesunięte o losową dla pacjenta liczbę dni (do ±10 lat); odstępy między badaniami pacjenta zachowane; godziny wyzerowane |
+| Szpital, oddział, aparat (nr seryjny, nazwa stacji), lekarze, technicy, numer badania (Accession) | usunięte |
+| Opisy serii i badania | zostają tylko słowa techniczne z listy (np. `PD SAG FS`, `T1 COR 3D`); resztę (np. nazwisko lekarza) program usuwa |
+| Identyfikatory UID | zastąpione nowymi, spójnymi w obrębie badania |
+| Tagi prywatne producentów, nakładki (overlay) | usunięte |
+| Nazwy plików i katalogów | nadane od nowa — nazwy z wejścia nie trafiają do wyniku |
+| Obraz | bez zmian |
 
-## Installation
+### Pliki pominięte (do ręcznego przejrzenia)
 
-Download `DICOM-Anonymizer.exe` from the [Releases](../../releases) page and run it directly. No installation required.
+Program **nie zapisuje** plików, w których dane osobowe mogą być wpisane w sam obraz albo które nie są obrazem:
+zrzuty ekranu i *secondary capture* (SC/OT), pliki z `BurnedInAnnotation=YES`, raporty (SR, PDF), stany prezentacji,
+DICOMDIR. Lista jest w pliku `_quarantine_review_CONFIDENTIAL_*.csv` w mapping-dir. Zrzuty ekranu można dołączyć
+opcją `--allow-secondary` dopiero po sprawdzeniu, że nie ma na nich nazwiska.
 
-## Usage
+### Pliki poufne (mapping-dir)
 
-1. Launch `DICOM-Anonymizer.exe`
-2. **Input folder** — select the folder containing original DICOM files (subfolders are scanned recursively)
-3. **Output folder** — select where anonymized files will be saved (folder structure is preserved)
-4. **Prefix** — optional prefix for generated patient IDs (default: `ANON`)
-5. Click **Start**
+| Plik | Po co | Uwaga |
+|---|---|---|
+| `_anonymizer_KEY_CONFIDENTIAL.txt` | klucz pseudonimów; ten sam klucz = te same pseudonimy przy kolejnych partiach danych | przechowuj bezpiecznie; utrata = nowi pacjenci dostaną pseudonimy niespójne z poprzednimi |
+| `_mapping_CONFIDENTIAL_*.csv` | oryginalny ID ↔ pseudonim ↔ przesunięcie dat | **klucz pseudonimizacji (RODO art. 4 pkt 5)** — umożliwia odtworzenie tożsamości i dat |
+| `_audit_log_CONFIDENTIAL_*.csv` | każdy plik: skąd, dokąd, sumy SHA-256, status | zawiera oryginalne ścieżki |
+| `_quarantine_review_CONFIDENTIAL_*.csv` | pliki pominięte i powód | — |
 
-Output patient IDs follow the format `PREFIX_XXXXXXXX` where `XXXXXXXX` is a SHA-256 derived hash of the original patient ID. The same original ID always maps to the same anonymized ID within a session.
+Odtworzenie daty: `data_oryginalna = data_w_pliku − DateShiftDays` (z pliku mapowania).
 
-## What gets anonymized
+## Wiersz poleceń
 
-| Tag | Action |
-|-----|--------|
-| Patient name | Replaced with anonymized ID |
-| Patient ID | Replaced with anonymized ID |
-| All other `(0010,xxxx)` tags | Removed |
-| All PN (person name) tags | Removed |
-| Study/series/instance UIDs | Remapped consistently |
-| Dates | Shifted by random per-patient offset |
-| Times | Zeroed out |
-| Private tags | Removed |
+Ten sam program z argumentami działa bez okna (także `python anonymize_dicom.py …` albo `python -m dicom_anonymizer …`):
 
-## Building from source
-
-Requires Python 3.10 and [Poetry](https://python-poetry.org/).
-
-```bash
-git clone https://github.com/YOUR_USERNAME/dicom-anonymizer.git
-cd dicom-anonymizer
-poetry install
-poetry run python anonymize_dicom.py
+```
+DICOM-Anonymizer.exe WEJSCIE WYJSCIE -m POUFNE [opcje]
 ```
 
-To build a Windows `.exe` locally (on Windows):
+| Opcja | Domyślnie | Znaczenie |
+|---|---|---|
+| `--profile research\|basic` | `research` | `research`: Basic Profile + płeć/wiek + przesunięte daty + oczyszczone opisy. `basic`: sam Basic Profile (bez płci, wieku, dat i opisów) |
+| `--dates shift\|remove` | wg profilu | przesunąć daty (odwracalne z plikiem mapowania) albo usunąć |
+| `--key-file PLIK` | `POUFNE/_anonymizer_KEY_CONFIDENTIAL.txt` | klucz pseudonimów (tworzony przy pierwszym uruchomieniu) |
+| `--legacy-ids` | wył. | pseudonimy i przesunięcia dat jak w wersji 1.x (SHA-256 bez klucza) — tylko do ponownej anonimizacji danych, które już mają pseudonimy z v1 |
+| `--patient-id-source folder\|tag` | `folder` | skąd ID pacjenta: nazwa podkatalogu (pliki leżące bezpośrednio w wejściu: tag PatientID) albo zawsze tag PatientID |
+| `--allow-secondary` | wył. | zapisuj też zrzuty ekranu SC/OT |
+| `--no-mapping` | wył. | nie zapisuj pliku mapowania (bez klucza pseudonimizacja staje się nieodwracalna) |
+| `--prefix` | `ANON` | przedrostek pseudonimu |
+
+Kod wyjścia: `0` — wszystko zapisane albo świadomie pominięte, `1` — błędy części plików (patrz dziennik), `2` — złe argumenty
+(np. mapping-dir wewnątrz output) — nic nie zapisano.
+
+### Bezpieczne ustawienia domyślne i ich alternatywy
+
+- **Pseudonimy z kluczem (HMAC-SHA256).** Bez klucza nie da się potwierdzić, że pseudonim należy do znanego ID pacjenta.
+  Wersja 1.x liczyła pseudonim z SHA-256 samego ID (bez klucza) — kto zna ID, mógł go odtworzyć. Zgodność z danymi z v1:
+  `--legacy-ids` (pseudonimy jak w v1; UID-y i tak nowe).
+- **Daty przesunięte, przesunięcie zapisane w pliku mapowania** — odwracalne tylko z plikiem poufnym. Pełna nieodwracalność:
+  `--dates remove` albo `--no-mapping` (i nieprzechowywanie klucza).
+
+## Zgodność ze standardem
+
+Reguły pochodzą wprost z tabeli **PS3.15 E.1-1** (wydanie w `dicom_anonymizer/ps315_table.py`, generowane skryptem
+`tools/gen_ps315.py` z XML standardu). Test `tests/test_ps315_coverage.py` wstawia każdy atrybut tabeli do syntetycznego
+pliku i sprawdza wynik — w CI drukuje pokrycie (obecnie 100% atrybutów obsłużonych zgodnie z profilem, oba profile).
+W pliku wynikowym: `PatientIdentityRemoved=YES`, `DeidentificationMethod`, `DeidentificationMethodCodeSequence`
+(kody CID 7050 użytych opcji), `LongitudinalTemporalInformationModified`.
+
+Ograniczenie: program nie rozpoznaje tekstu wpisanego w piksele (OCR). Chroni przed nim, pomijając typy obiektów, w których
+taki tekst bywa (zrzuty ekranu, SC/OT, `BurnedInAnnotation=YES`). Zwykłe serie MR z reguły nie mają danych wpisanych w obraz — przy nowym źródle danych warto przejrzeć kilka obrazów.
+
+## Dla programisty
 
 ```bash
-poetry run pyinstaller --onefile --windowed --collect-data gooey anonymize_dicom.py
+poetry install --no-root            # rdzeń + testy (Linux/macOS/Windows, bez GUI)
+poetry run pytest -s                # testy na syntetycznych DICOM-ach, drukuje pokrycie PS3.15
+poetry install --no-root --with gui,build   # GUI (Gooey/wxPython) i PyInstaller — Windows
+poetry run pyinstaller --onefile --name DICOM-Anonymizer --collect-data gooey --hidden-import six --hidden-import dicom_anonymizer.gui anonymize_dicom.py
 ```
 
-## Notes
-
-- Files are identified as DICOM by magic bytes (`DICM` at offset 128), not by extension
-- The tool does **not** handle burned-in pixel annotations — if detected, a warning is printed but the file is still processed
-- Date offsets are random per patient and not stored — re-running on the same data will produce different date shifts
+Układ: `dicom_anonymizer/core.py` (reguły dla jednego zbioru danych), `process.py` (katalogi, klucz, pliki poufne),
+`cli.py`, `gui.py` (Gooey, opcjonalny), `text.py` (biała lista słów w opisach), `ps315_table.py` (generowane).
+CI (`.github/workflows/ci.yml`): testy Linux + Windows, potem build exe z `poetry.lock` i test exe na syntetycznym zbiorze.
+Testy używają wyłącznie danych syntetycznych (`tests/synthetic.py`); prawdziwych danych pacjentów nie dodawaj do repo.

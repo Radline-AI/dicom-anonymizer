@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (from poetry.lock, without GUI)
+        run: |
+          pip install "poetry>=2,<3"
+          poetry install --no-root
+      - name: Tests (incl. PS3.15 Table E.1-1 coverage)
+        run: poetry run pytest -v -s
+
+  build-windows:
+    name: Build Windows exe + smoke test
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install (from poetry.lock, with GUI and build tools)
+        run: |
+          pip install "poetry>=2,<3"
+          poetry install --no-root --with gui,build
+      - name: GUI module imports
+        run: poetry run python -c "import dicom_anonymizer.gui"
+      - name: Build exe
+        run: >
+          poetry run pyinstaller --onefile --name "DICOM-Anonymizer"
+          --collect-data gooey --hidden-import six --hidden-import dicom_anonymizer.gui
+          anonymize_dicom.py
+      - name: Smoke test exe on synthetic data
+        shell: bash
+        run: |
+          poetry run python -m tests.make_synthetic "$RUNNER_TEMP/syn"
+          ./dist/DICOM-Anonymizer.exe "$RUNNER_TEMP/syn/in" "$RUNNER_TEMP/syn/out" -m "$RUNNER_TEMP/syn/maps" | tee smoke.log
+          grep -q "Done: 4/6 files saved, 2 patients." smoke.log
+          test "$(find "$RUNNER_TEMP/syn/out" -name '*.dcm' | wc -l)" -eq 4
+          ./dist/DICOM-Anonymizer.exe --version
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: DICOM-Anonymizer-Windows
+          path: dist/DICOM-Anonymizer.exe
