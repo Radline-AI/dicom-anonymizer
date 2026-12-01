@@ -16,7 +16,8 @@ X/Z -> Z, X/D -> D, X/Z/D -> Z, Z/D -> Z, X/Z/U* -> U (UI) or Z (other VRs).
 Safety nets for attributes NOT listed in Table E.1-1:
   - all private (odd group) attributes, curves (50xx) and overlays (60xx) removed;
   - every remaining attribute of group 0010 removed;
-  - every remaining PN removed;
+  - every remaining PN removed, and every element of unknown VR (UN: not in the data dictionary);
+  - every remaining UI remapped, except standard-defined UIDs (SOP classes, transfer syntaxes, coding schemes);
   - every remaining DA/DT shifted (or removed) and TM zeroed, like listed dates;
   - inside a listed sequence (any action other than K/X/Z) unlisted free text (LO/LT/SH/ST/UC/UT) is scrubbed
     with the Clean Descriptors whitelist — items of e.g. Content or Graphic Annotation sequences carry free text.
@@ -140,7 +141,7 @@ class Pseudonymizer:
 
     def date_shift(self, original_id: str) -> int:
         span = 2 * DATE_SHIFT_RANGE_DAYS
-        if self.legacy_ids:
+        if self.legacy_ids:  # exactly as v1 (may be 0 for ~1/7300 patients — kept for compatibility)
             seed = int(hashlib.sha256(str(original_id).encode()).hexdigest()[:8], 16)
             return (seed % span) - DATE_SHIFT_RANGE_DAYS
         seed = int(self._mac("dateshift", str(original_id))[:12], 16)
@@ -226,44 +227,55 @@ class _Walker:
         self.profile = profile
         self.date_shift = date_shift
 
-    def resolve(self, tag: Tag) -> str | None:
+    def resolve(self, tag: Tag, top_level: bool = True) -> str | None:
         entry = TABLE.get((tag.group, tag.element))
         if entry is None:
             return None
         _, basic, options = entry
-        if self.profile.keep_patient_chars and tag in PATIENT_CHARS_KEPT:
-            return "K"
+        if self.profile.keep_patient_chars and tag in PATIENT_CHARS_KEPT and top_level:
+            return "K"  # top-level values are re-validated in anonymize_dataset; nested copies follow the Basic Profile
         if self.profile.shift_dates and options.get("modified_dates") == "C":
             return "C_DATES"
         if self.profile.clean_descriptors and options.get("clean_desc") == "C":
             return "C_DESC"
         return _COMPOUND.get(basic, basic)
 
-    def walk(self, ds: Dataset, in_listed_sq: bool = False) -> None:
+    def walk(self, ds: Dataset, in_listed_sq: bool = False, depth: int = 0) -> None:
         to_delete = []
         for elem in list(ds):
             tag = elem.tag
             if tag.is_private or _is_repeating_graphics(tag.group):
                 to_delete.append(tag)
                 continue
-            action = self.resolve(tag)
+            action = self.resolve(tag, top_level=depth == 0)
             if action is None:
                 action = self.safety_net(elem, in_listed_sq)
-            if self.apply(ds, elem, action, in_listed_sq):
+            if self.apply(ds, elem, action, in_listed_sq, depth):
                 to_delete.append(tag)
         for tag in to_delete:
             del ds[tag]
 
     def safety_net(self, elem, in_listed_sq: bool) -> str:
-        if elem.tag.group == 0x0010 or elem.VR == "PN":
-            return "X"
+        if elem.tag.group == 0x0010 or elem.VR in ("PN", "UN"):
+            return "X"  # UN: not in the data dictionary, content unknown -> remove
         if elem.VR in ("DA", "DT", "TM"):
             return "C_DATES" if self.profile.shift_dates else "Z"
+        if elem.VR == "UI":
+            return "U_UNLISTED"  # instance-like UIDs remapped, standard-defined ones kept (see _remap_uid)
         if in_listed_sq and elem.VR in TEXT_VRS:
             return "C_DESC"
         return "K"
 
-    def apply(self, ds: Dataset, elem, action: str, in_listed_sq: bool = False) -> bool:
+    def _remap_uid(self, elem, listed: bool = True) -> None:
+        """Listed (Table E.1-1 U/D) UIDs are always replaced; unlisted ones only if not standard-defined."""
+        if not elem.value:
+            return
+        vals = list(elem.value) if elem.VM > 1 else [elem.value]
+        keep_all = not listed and elem.keyword.endswith(("ClassUID", "SyntaxUID", "SchemeUID", "CreatorUID"))
+        new = [str(v) if keep_all or (not listed and is_well_known_uid(v)) else self.pseudo.uid(str(v)) for v in vals]
+        elem.value = new if elem.VM > 1 else new[0]
+
+    def apply(self, ds: Dataset, elem, action: str, in_listed_sq: bool = False, depth: int = 0) -> bool:
         """Apply an action in place. Returns True if the element must be deleted."""
         vr = elem.VR
         if action == "X":
@@ -274,22 +286,20 @@ class _Walker:
             else:  # K, D, U, C_*: keep the sequence, de-identify its items with the same rules
                 listed = in_listed_sq or action != "K"
                 for item in elem.value:
-                    self.walk(item, listed)
+                    self.walk(item, listed, depth + 1)
             return False
         if action == "K":
             return False
         if action == "Z":
             elem.value = None
+        elif action in ("D", "U") and vr == "UI":
+            self._remap_uid(elem)
+        elif action == "U_UNLISTED":
+            self._remap_uid(elem, listed=False)
         elif action == "D":
-            elem.value = self.pseudo.uid(str(elem.value)) if vr == "UI" and elem.value else _DUMMY.get(vr)
+            elem.value = _DUMMY.get(vr)
         elif action == "U":
-            if vr == "UI":
-                if elem.value:
-                    vals = elem.value if elem.VM > 1 else [elem.value]
-                    new = [self.pseudo.uid(str(v)) for v in vals]
-                    elem.value = new if elem.VM > 1 else new[0]
-            else:
-                elem.value = None
+            elem.value = None
         elif action == "C_DATES":
             elem.value = self._date_value(elem)
         elif action == "C_DESC":
@@ -351,8 +361,15 @@ def anonymize_dataset(ds: Dataset, original_pid: str, pseudo: Pseudonymizer, pro
     return ds
 
 
+def is_well_known_uid(value) -> bool:
+    """True for UIDs defined by the DICOM standard (SOP classes, transfer syntaxes, coding schemes, ...)."""
+    uid = pydicom.uid.UID(str(value).strip())
+    return uid.name != str(uid)
+
+
 def rebuild_file_meta(ds: Dataset) -> None:
-    """Replace file meta information so it carries no original UIDs or AE titles."""
+    """Replace file meta information (and the 128-byte preamble) so they carry no original UIDs, AE titles or text."""
+    ds.preamble = b"\x00" * 128
     old = getattr(ds, "file_meta", None)
     ts = old.get("TransferSyntaxUID") if old is not None else None
     meta = pydicom.dataset.FileMetaDataset()

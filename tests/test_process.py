@@ -144,3 +144,27 @@ def test_entry_script_runs_as_cli_without_gui_dependencies(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "Done: 4/6 files saved" in res.stdout
     assert "gooey" not in res.stderr.lower()
+
+
+def test_files_without_patient_id_are_quarantined_not_merged(tmp_path):
+    from .synthetic import mr_dataset, write
+
+    inp = tmp_path / "in"
+    for i in (1, 2):
+        ds = mr_dataset(patient_id="", study_uid=f"1.2.826.0.1.3680043.10.998.{i}", series_uid=f"1.2.826.0.1.3680043.10.998.{i}.1")
+        write(ds, inp / f"loose{i}")
+    summary = run(inp, tmp_path / "out", tmp_path / "maps", make_profile("research"), log=lambda s: None)
+    assert summary.saved == 0 and summary.quarantine_reasons == {"no_patient_id": 2}
+
+
+def test_bad_key_file_is_a_usage_error(tmp_path):
+    inp = make_tree(tmp_path)
+    key = tmp_path / "key.txt"
+    key.write_text("not-hex")
+    assert main([str(inp), str(tmp_path / "out"), "-m", str(tmp_path / "maps"), "--key-file", str(key)]) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
+def test_new_key_file_is_owner_only(tmp_path):
+    run_tree(tmp_path)
+    assert ((tmp_path / "maps" / KEY_FILE_NAME).stat().st_mode & 0o077) == 0

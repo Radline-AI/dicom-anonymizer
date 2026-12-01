@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import os
 import secrets
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -50,13 +51,18 @@ def find_dicoms(root: Path) -> list[Path]:
 
 def load_or_create_key(key_file: Path, log: Callable[[str], None]) -> bytes:
     if key_file.exists():
-        key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
+        try:
+            key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
+        except (ValueError, UnicodeDecodeError) as e:
+            raise UsageError(f"key file {key_file} is not a hex key: {type(e).__name__}") from None
         if len(key) < 16:
             raise UsageError(f"key file {key_file} is too short")
         return key
     key_file.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
-    key_file.write_text(key.hex() + "\n", encoding="ascii")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # owner-only where the OS supports it
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(key.hex() + "\n")
     log(f"Created new key: {key_file}  (CONFIDENTIAL — keep it to get the same pseudonyms next time)")
     return key
 
@@ -124,6 +130,8 @@ def run(
     if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
         raise UsageError("prefix must be alphanumeric (with _ or -)")
 
+    if out.exists() and any(out.iterdir()):
+        log(f"WARNING: output folder is not empty: {out} (files with the same pseudonymous path are overwritten)")
     out.mkdir(parents=True, exist_ok=True)
     mdir.mkdir(parents=True, exist_ok=True)
     key = load_or_create_key(Path(key_file).resolve() if key_file else mdir / KEY_FILE_NAME, log)
@@ -156,10 +164,10 @@ def run(
             if patient_id_source == "folder" and len(rel.parts) > 1:
                 pid = rel.parts[0]
             else:
-                pid = str(ds.get("PatientID", "") or "").strip() or "UNKNOWN"
-            anon_id = pseudo.patient_id(pid)
+                pid = str(ds.get("PatientID", "") or "").strip()
+            anon_id = pseudo.patient_id(pid) if pid else ""
             row["anon_id"] = anon_id
-            reason = quarantine_reason(ds, allow_secondary=allow_secondary)
+            reason = quarantine_reason(ds, allow_secondary=allow_secondary) or ("" if pid else "no_patient_id")
             if reason:
                 row.update(status="QUARANTINED", detail=reason)
                 quarantine.append({"source": str(rel), "reason": reason})

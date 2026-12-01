@@ -195,3 +195,44 @@ def test_tag_lookup_uses_tag_objects():
 
     t = Tag(0x0008, 0x0080)
     assert (t.group, t.element) in TABLE
+
+
+# ── regressions from the independent review (2026-12-01) ──
+
+
+def test_unlisted_instance_uids_remapped_well_known_kept():
+    ds = mr_dataset()
+    own = ds.SOPInstanceUID
+    ds.add_new(0x00081167, "UI", own)  # Multi-frame Source SOP Instance UID (not in Table E.1-1)
+    ds.add_new(0x00209312, "UI", "1.2.826.0.1.3680043.10.999.77")  # Volume Frame of Reference UID
+    anon(ds)
+    assert ds[0x00081167].value == ds.SOPInstanceUID != own
+    assert ds[0x00209312].value != "1.2.826.0.1.3680043.10.999.77"
+    assert ds.SOPClassUID == MRImageStorage
+
+
+def test_nested_patient_age_and_sex_not_kept():
+    from pydicom.dataset import Dataset
+
+    ds = mr_dataset()
+    item = Dataset()
+    item.PatientAge = "099Y"
+    item.PatientSex = "X"
+    ds.ReferencedImageSequence = [item]
+    anon(ds)
+    nested = ds.ReferencedImageSequence[0]
+    assert nested.get("PatientAge") in (None, "") and nested.get("PatientSex") in (None, "")
+
+
+def test_unknown_vr_elements_removed():
+    ds = mr_dataset()
+    ds.add_new(0x00230010, "UN", b"SYNTHSURNAME")  # even group, unknown to the dictionary
+    anon(ds)
+    assert 0x00230010 not in ds
+
+
+def test_preamble_cleared():
+    ds = mr_dataset()
+    ds.preamble = b"SYNTHSURNAME".ljust(128, b"\x00")
+    rebuild_file_meta(anon(ds))
+    assert ds.preamble == b"\x00" * 128
