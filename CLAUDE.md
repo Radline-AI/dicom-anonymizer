@@ -17,7 +17,14 @@ Diagnoza stanu v1 (2026-12-01): `../arthroscan-agents/praca/diagnoza/dicom-anony
   Testy tylko na plikach syntetycznych z wymyślonymi danymi (`tests/synthetic.py`). Pliki z mapping-dir
   (klucz, `_mapping_CONFIDENTIAL_*`) to klucz pseudonimizacji — nigdy do repo.
 - Anonimizację prawdziwych danych ze szpitala uruchamia właściciel.
-- Gałęzie `agent/anonimizacja/<temat>`; do `main` scalam sam po zielonym CI (D-006), merge bez przepisywania historii.
+- Każda zmiana kodu (nie tylko `*.md`): D-008, ZESPOL „Jakość kodu” — wymagania przed kodem w
+  `../arthroscan-agents/praca/zadania/anonimizacja/<temat>.md` (wzór `szablony/wymagania.md`), testy najpierw (padają
+  na starym kodzie), przegląd nie-autora: `node ops/przeglad.mjs zlec dicom-anonymizer main..<gałąź> --wymagania <plik>
+  --autor anonimizacja` (świeże podagenty, polecenie dokładnie z narzędzia). Hak `reference-transaction` odrzuca kod
+  na `main` bez raportu w `praca/przeglady/dicom-anonymizer/`.
+- Gałęzie `agent/anonimizacja/<temat>` tylko lokalnie; do `main` scalam sam przy `Wynik: scalić` i zielonych testach,
+  merge bez przepisywania historii; wypycham tylko `main`.
+- Pominięte testy: `-ra` w `pyproject.toml` wypisuje je z liczbą i powodem w podsumowaniu pytest (D-008 pkt 6) — nie usuwać.
 - Commity bez podpisu Claude (D-006).
 - Każda zmiana reguł: test (nazwa testu wskazuje punkt diagnozy) + podbicie `__version__` (trafia do `DeidentificationMethod`).
 - Kod, komentarze, commity po angielsku; README po polsku (dla użytkownika w szpitalu).
