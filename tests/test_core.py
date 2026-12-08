@@ -1,6 +1,8 @@
 """Single-dataset behaviour. Each test names the diagnosis item it guards (praca/diagnoza/dicom-anonymizer.md)."""
 
 import copy
+import re
+import unicodedata
 
 import pytest
 from pydicom.tag import Tag
@@ -29,7 +31,8 @@ def anon(ds, profile=RESEARCH, pid="SYNTHPID001", key=KEY, **kw):
 
 def test_s1_listed_tags_are_actually_removed():
     ds = anon(mr_dataset())
-    for kw in ("InstitutionName", "InstitutionAddress", "StationName", "DeviceSerialNumber", "OperatorsName",
+    # Institution Name, Station Name, Device Serial Number: keyed pseudonyms since D-009 (test_d009_*)
+    for kw in ("InstitutionAddress", "OperatorsName",
                "ReferringPhysicianName", "PatientBirthDate", "PatientAddress", "OtherPatientIDs"):
         assert ds.get(kw) in (None, ""), kw  # X (removed) or Z (zero length)
     assert ds.AccessionNumber in ("", None) and ds.StudyID in ("", None)
@@ -244,3 +247,93 @@ def test_gate_contract_with_knee_measurement(profile_name, dates):
     ds = anon(mr_dataset(), make_profile(profile_name, dates))
     assert ds.PatientIdentityRemoved == "YES"
     assert "dicom-anonymizer 2." in ds.DeidentificationMethod
+
+
+# ── D-009: hospital, department, station and device under a stable keyed pseudonym ──────────────────────────────
+
+SOURCE_FORMAT = {
+    "InstitutionName": r"INST_[0-9A-F]{10}",
+    "InstitutionalDepartmentName": r"DEPT_[0-9A-F]{10}",
+    "StationName": r"STN_[0-9A-F]{10}",
+    "DeviceSerialNumber": r"DEV_[0-9A-F]{10}",
+}
+
+
+def with_dept(**kw):
+    return mr_dataset(InstitutionalDepartmentName="SYNTH RTG", **kw)
+
+
+def test_d009_source_pseudonyms_consistent_and_keyed():
+    a = anon(with_dept())
+    b = anon(with_dept(patient_id="SYNTHPID002", instance_number=2), pid="SYNTHPID002")  # other patient, same site
+    other_key = anon(with_dept(), key=b"y" * 32)
+    for kw, fmt in SOURCE_FORMAT.items():
+        assert re.fullmatch(fmt, str(a.get(kw))), (kw, a.get(kw))
+        assert a.get(kw) == b.get(kw), kw
+        assert a.get(kw) != other_key.get(kw), kw
+    assert anon(with_dept(InstitutionName="SYNTH OTHER HOSPITAL")).InstitutionName != a.InstitutionName
+
+
+def test_d009_source_pseudonym_scope():
+    h1 = anon(with_dept(InstitutionName="SYNTH HOSPITAL A", StationName="SYNTHMR1"))
+    h2 = anon(with_dept(InstitutionName="SYNTH HOSPITAL B", StationName="SYNTHMR1"))
+    assert h1.InstitutionalDepartmentName != h2.InstitutionalDepartmentName  # same department name, other hospital
+    assert h1.StationName != h2.StationName
+    m1 = anon(mr_dataset(Manufacturer="ACMEVENDOR", DeviceSerialNumber="SN-SYNTH-1"))
+    m2 = anon(mr_dataset(Manufacturer="OTHERVENDOR", DeviceSerialNumber="SN-SYNTH-1"))
+    assert m1.DeviceSerialNumber != m2.DeviceSerialNumber  # same serial, other manufacturer
+    assert m1.Manufacturer == "ACMEVENDOR"  # not in Table E.1-1: kept
+
+
+def test_d009_source_pseudonym_normalization():
+    nfc = "SYNTH SZPITAL ŚW. ŁUKASZA"
+    nfd = unicodedata.normalize("NFD", nfc)
+    assert nfd != nfc
+    ref = anon(with_dept(InstitutionName=nfc))
+    for variant in (nfd, "  synth szpital  św. łukasza ", "Synth Szpital Św. Łukasza"):
+        got = anon(with_dept(InstitutionName=variant))
+        assert got.InstitutionName == ref.InstitutionName, variant
+        assert got.InstitutionalDepartmentName == ref.InstitutionalDepartmentName, variant  # scope normalized too
+
+
+@pytest.mark.parametrize("profile,legacy", [(RESEARCH, False), (BASIC, False), (RESEARCH, True)])
+def test_d009_source_pseudonyms_nested_both_profiles_and_legacy(profile, legacy):
+    from pydicom.dataset import Dataset
+
+    ref = anon(with_dept())
+    ds = with_dept()
+    item = Dataset()
+    item.ReferencedSOPClassUID = MRImageStorage
+    item.ReferencedSOPInstanceUID = "1.2.826.0.1.3680043.10.999.8"
+    item.InstitutionName = "SYNTH HOSPITAL"
+    item.StationName = "SYNTHSTATION"
+    ds.ReferencedImageSequence = [item]  # X/Z/U*: kept, items de-identified
+    out = anon(ds, profile, legacy_ids=legacy)
+    for kw, fmt in SOURCE_FORMAT.items():
+        assert re.fullmatch(fmt, str(out.get(kw))), (kw, out.get(kw))
+        assert out.get(kw) == ref.get(kw), kw  # independent of profile and of --legacy-ids (always keyed)
+    nested = out.ReferencedImageSequence[0]
+    assert nested.InstitutionName == ref.InstitutionName and nested.StationName == ref.StationName
+
+
+def test_d009_missing_or_empty_source_unchanged():
+    ds = mr_dataset(InstitutionName="")
+    del ds.StationName
+    out = anon(ds)
+    assert "StationName" not in out and "InstitutionalDepartmentName" not in out
+    assert out.InstitutionName in ("", None)
+    a, b = with_dept(), with_dept()  # department without an institution: empty scope, pseudonym still stable
+    del a.InstitutionName, b.InstitutionName
+    a, b = anon(a), anon(b)
+    assert re.fullmatch(SOURCE_FORMAT["InstitutionalDepartmentName"], str(a.get("InstitutionalDepartmentName")))
+    assert a.InstitutionalDepartmentName == b.InstitutionalDepartmentName
+
+
+def test_d009_method_text_declares_source_pseudonyms():
+    from dicom_anonymizer import __version__
+
+    assert tuple(int(x) for x in __version__.split(".")[:2]) >= (2, 1)
+    for prof in (RESEARCH, BASIC, make_profile("research", "remove")):
+        text = anon(mr_dataset(), prof).DeidentificationMethod
+        assert "+SP" in text.split(";")[0] and len(text) <= 64, text
+        assert text.endswith(f"dicom-anonymizer {__version__}"), text
