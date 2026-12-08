@@ -13,6 +13,13 @@ Action resolution for an attribute listed in Table E.1-1: an enabled option's ac
 over the Basic Profile action. Compound Basic Profile actions are resolved conservatively:
 X/Z -> Z, X/D -> D, X/Z/D -> Z, Z/D -> Z, X/Z/U* -> U (UI) or Z (other VRs).
 
+Source pseudonyms (D-009, both profiles): Institution Name, Institutional Department Name, Station Name and
+Device Serial Number are replaced by a stable keyed pseudonym (INST_/DEPT_/STN_/DEV_ + 10 hex of HMAC-SHA256 with
+the pseudonymization key), so data from the same hospital or device can be grouped without revealing its name.
+Department and station are scoped by the hospital, the serial number by the manufacturer. Table E.1-1 allows a
+dummy value (D) for three of them; Institutional Department Name is X only, so its pseudonym is a deliberate,
+documented deviation (owner's word 2026-12-08). DeidentificationMethod carries "+SP".
+
 Safety nets for attributes NOT listed in Table E.1-1:
   - all private (odd group) attributes, curves (50xx) and overlays (60xx) removed;
   - every remaining attribute of group 0010 removed;
@@ -28,6 +35,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -45,6 +53,16 @@ PATIENT_ID = Tag(0x0010, 0x0020)
 PATIENT_SEX = Tag(0x0010, 0x0040)
 PATIENT_AGE = Tag(0x0010, 0x1010)
 PATIENT_CHARS_KEPT = {PATIENT_SEX, PATIENT_AGE}
+
+# D-009: tag -> (pseudonym prefix, kind). Kind names the scope and the row in _sources_CONFIDENTIAL_*.csv.
+SOURCE_PSEUDONYMS = {
+    Tag(0x0008, 0x0080): ("INST", "institution"),  # Institution Name, Table E.1-1: X/Z/D
+    Tag(0x0008, 0x1040): ("DEPT", "department"),  # Institutional Department Name, X: deviation (D-009)
+    Tag(0x0008, 0x1010): ("STN", "station"),  # Station Name, X/Z/D
+    Tag(0x0018, 0x1000): ("DEV", "device"),  # Device Serial Number, X/Z/D
+}
+_SOURCE_SCOPE = {"institution": None, "department": "InstitutionName", "station": "InstitutionName",
+                 "device": "Manufacturer"}
 
 STRING_VRS = {"AE", "AS", "CS", "DA", "DS", "DT", "IS", "LO", "LT", "PN", "SH", "ST", "TM", "UC", "UI", "UR", "UT"}
 TEXT_VRS = {"LO", "LT", "SH", "ST", "UC", "UT"}
@@ -89,6 +107,7 @@ class Profile:
 
     def method_text(self) -> str:
         opts = [s for s, on in (("CD", self.clean_descriptors), ("MD", self.shift_dates), ("PC", self.keep_patient_chars)) if on]
+        opts.append("SP")  # source pseudonyms (D-009), every profile
         text = "PS3.15 Basic Profile" + ("+" + "+".join(opts) if opts else "") + f"; dicom-anonymizer {__version__}"
         return text[:64]  # VR LO limit
 
@@ -156,6 +175,21 @@ class Pseudonymizer:
             self._uid_cache[original_uid] = "2.25." + str(int(self._mac("uid", original_uid)[:32], 16))
         return self._uid_cache[original_uid]
 
+    def source(self, prefix: str, kind: str, value: str, scope: str = "") -> str:
+        """Stable keyed pseudonym of a source identifier (D-009); ``value`` and ``scope`` already normalized.
+
+        Always keyed, also with ``legacy_ids`` (v1 had no equivalent). The scope is length-prefixed so that
+        (scope, value) pairs cannot collide by shifting a separator.
+        """
+        return f"{prefix}_{self._mac('source:' + kind, f'{len(scope)}:{scope}|{value}')[:10].upper()}"
+
+
+def normalize_source(value) -> str:
+    """Unicode NFC, outer spaces stripped, inner runs of spaces collapsed, upper case ('' for None)."""
+    if value is None:
+        return ""
+    return " ".join(unicodedata.normalize("NFC", str(value)).split()).upper()
+
 
 # ── date / age helpers ───────────────────────────────────────────────────────
 
@@ -222,12 +256,16 @@ def _is_repeating_graphics(group: int) -> bool:
 
 
 class _Walker:
-    def __init__(self, pseudo: Pseudonymizer, profile: Profile, date_shift: int):
+    def __init__(self, pseudo: Pseudonymizer, profile: Profile, date_shift: int, scopes: dict[str, str] | None = None):
         self.pseudo = pseudo
         self.profile = profile
         self.date_shift = date_shift
+        self.scopes = scopes or {}  # kind -> normalized top-level scope value (hospital / manufacturer)
+        self.sources: set[tuple[str, str, str, str]] = set()  # (kind, scope, original, pseudonym) used here
 
     def resolve(self, tag: Tag, top_level: bool = True) -> str | None:
+        if tag in SOURCE_PSEUDONYMS:
+            return "P_SOURCE"
         entry = TABLE.get((tag.group, tag.element))
         if entry is None:
             return None
@@ -309,9 +347,27 @@ class _Walker:
                 elem.value = "\\".join(c for c in cleaned if c) or None
             else:
                 return True  # non-text attribute under Clean Descriptors: remove
+        elif action == "P_SOURCE":
+            if vr not in ("LO", "SH"):
+                return True  # unexpected VR (e.g. UN): content unknown -> remove (fail closed)
+            elem.value = self._source_value(elem)
         else:
             raise ValueError(f"unknown action {action!r} for {elem.tag}")
         return False
+
+    def _source_value(self, elem):
+        """Keyed pseudonym per value; empty stays empty (no source is invented)."""
+        prefix, kind = SOURCE_PSEUDONYMS[elem.tag]
+        scope = self.scopes.get(kind, "")
+        vals = elem.value if elem.VM > 1 else [elem.value]
+        new = []
+        for v in vals:
+            original = normalize_source(v)
+            if original:
+                pseudonym = self.pseudo.source(prefix, kind, original, scope)
+                self.sources.add((kind, scope, original, pseudonym))
+                new.append(pseudonym)
+        return "\\".join(new) or None
 
     def _date_value(self, elem):
         if elem.value in (None, ""):
@@ -329,13 +385,27 @@ class _Walker:
         return "\\".join(new) if new else None
 
 
-def anonymize_dataset(ds: Dataset, original_pid: str, pseudo: Pseudonymizer, profile: Profile) -> Dataset:
-    """De-identify ``ds`` in place (file meta excluded — see :func:`rebuild_file_meta`) and return it."""
+def anonymize_dataset(
+    ds: Dataset,
+    original_pid: str,
+    pseudo: Pseudonymizer,
+    profile: Profile,
+    sources: set[tuple[str, str, str, str]] | None = None,
+) -> Dataset:
+    """De-identify ``ds`` in place (file meta excluded — see :func:`rebuild_file_meta`) and return it.
+
+    If ``sources`` is given, the (kind, scope, original, pseudonym) rows of the source pseudonyms used in this
+    dataset are added to it (normalized originals; confidential, for _sources_CONFIDENTIAL_*.csv).
+    """
     age = best_age(ds)
     sex = best_sex(ds)
     shift = pseudo.date_shift(original_pid) if profile.shift_dates else 0
+    scopes = {kind: normalize_source(ds.get(kw, "")) if kw else "" for kind, kw in _SOURCE_SCOPE.items()}
 
-    _Walker(pseudo, profile, shift).walk(ds)
+    walker = _Walker(pseudo, profile, shift, scopes)
+    walker.walk(ds)
+    if sources is not None:
+        sources |= walker.sources
 
     anon_id = pseudo.patient_id(original_pid)
     ds.PatientName = anon_id

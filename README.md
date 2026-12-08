@@ -1,8 +1,8 @@
 # DICOM Anonymizer
 
 Program do anonimizacji (pseudonimizacji) badań DICOM przed przekazaniem ich do projektu ArthroScan.
-Usuwa dane pacjenta, lekarzy i szpitala zgodnie z profilem **DICOM PS3.15 — Basic Application Level
-Confidentiality Profile**, zostawia obraz i parametry aparatu potrzebne do analizy.
+Usuwa dane pacjenta i lekarzy zgodnie z profilem **DICOM PS3.15 — Basic Application Level Confidentiality
+Profile**, szpital i aparat zastępuje stałym skrótem, zostawia obraz i parametry aparatu potrzebne do analizy.
 
 ## Dla osoby w szpitalu — krok po kroku
 
@@ -17,9 +17,10 @@ Confidentiality Profile**, zostawia obraz i parametry aparatu potrzebne do anali
    ```
 3. Uruchom `DICOM-Anonymizer.exe` (dwuklik) i wskaż:
    - **input** — katalog wejściowy,
-   - **output** — nowy, pusty katalog na wynik (ten katalog przekazujesz dalej),
-   - **mapping-dir** — katalog na pliki **POUFNE** (klucz, tabela pacjentów, dziennik) — **inny niż output**
-     i niż katalog, który będzie przekazywany. Zostaje w szpitalu.
+   - **output** — nowy, pusty katalog na wynik (ten katalog przekazujesz dalej). Do katalogu, w którym już coś jest,
+     program nic nie zapisze i zakończy się komunikatem. Katalogu wejściowego nigdy nie zmienia,
+   - **mapping-dir** — katalog na pliki **POUFNE** (klucz, tabela pacjentów i źródeł, dziennik) — **inny niż output
+     i input** i niż katalog, który będzie przekazywany. Zostaje w szpitalu.
    Resztę ustawień zostaw domyślnie. Kliknij **Start**.
 4. Na końcu program wypisze: ile plików zapisał, ile pominął do ręcznego przejrzenia i gdzie są pliki poufne.
 5. Przekazujesz **tylko katalog output**. Katalog mapping-dir zostaje u Ciebie.
@@ -32,7 +33,8 @@ Confidentiality Profile**, zostawia obraz i parametry aparatu potrzebne do anali
 | Data urodzenia, adres, telefon, inne ID | usunięte |
 | Płeć, wiek | zachowane (wiek ≥ 90 lat zapisany jako 90) |
 | Daty badania | przesunięte o losową dla pacjenta liczbę dni (do ±10 lat); odstępy między badaniami pacjenta zachowane; godziny wyzerowane |
-| Szpital, oddział, aparat (nr seryjny, nazwa stacji), lekarze, technicy, numer badania (Accession) | usunięte |
+| Szpital, oddział, nazwa stacji, nr seryjny aparatu | zastąpione stałym skrótem z kluczem (`INST_…`, `DEPT_…`, `STN_…`, `DEV_…`): ten sam szpital albo aparat = ten sam skrót przy tym samym kluczu, więc dane da się grupować po źródle bez nazwy |
+| Adres szpitala, lekarze, technicy, numer badania (Accession) | usunięte |
 | Opisy serii i badania | zostają tylko słowa techniczne z listy (np. `PD SAG FS`, `T1 COR 3D`); resztę (np. nazwisko lekarza) program usuwa |
 | Identyfikatory UID | zastąpione nowymi, spójnymi w obrębie badania |
 | Tagi prywatne producentów, nakładki (overlay) | usunięte |
@@ -52,6 +54,7 @@ opcją `--allow-secondary` dopiero po sprawdzeniu, że nie ma na nich nazwiska.
 |---|---|---|
 | `_anonymizer_KEY_CONFIDENTIAL.txt` | klucz pseudonimów; ten sam klucz = te same pseudonimy przy kolejnych partiach danych | przechowuj bezpiecznie; utrata = nowi pacjenci dostaną pseudonimy niespójne z poprzednimi |
 | `_mapping_CONFIDENTIAL_*.csv` | oryginalny ID ↔ pseudonim ↔ przesunięcie dat | **klucz pseudonimizacji (RODO art. 4 pkt 5)** — umożliwia odtworzenie tożsamości i dat |
+| `_sources_CONFIDENTIAL_*.csv` | który skrót to który szpital, oddział, stacja, aparat (nazwy wielkimi literami) | ujawnia źródło danych |
 | `_audit_log_CONFIDENTIAL_*.csv` | każdy plik: skąd, dokąd, sumy SHA-256, status | zawiera oryginalne ścieżki |
 | `_quarantine_review_CONFIDENTIAL_*.csv` | pliki pominięte i powód | — |
 
@@ -77,7 +80,7 @@ DICOM-Anonymizer.exe WEJSCIE WYJSCIE -m POUFNE [opcje]
 | `--prefix` | `ANON` | przedrostek pseudonimu |
 
 Kod wyjścia: `0` — wszystko zapisane albo świadomie pominięte, `1` — błędy części plików (patrz dziennik), `2` — złe argumenty
-(np. mapping-dir wewnątrz output) — nic nie zapisano.
+(np. niepusty output, mapping-dir wewnątrz output albo input) — nic nie zapisano.
 
 ### Bezpieczne ustawienia domyślne i ich alternatywy
 
@@ -94,6 +97,11 @@ Reguły pochodzą wprost z tabeli **PS3.15 E.1-1** (wydanie w `dicom_anonymizer/
 pliku i sprawdza wynik — w CI drukuje pokrycie (obecnie 100% atrybutów obsłużonych zgodnie z profilem, oba profile).
 W pliku wynikowym: `PatientIdentityRemoved=YES`, `DeidentificationMethod`, `DeidentificationMethodCodeSequence`
 (kody CID 7050 użytych opcji), `LongitudinalTemporalInformationModified`.
+
+Skróty źródła (`+SP` w `DeidentificationMethod`, decyzja D-009 projektu): dla nazwy szpitala, nazwy stacji i numeru
+seryjnego tabela dopuszcza wartość zastępczą (D), więc skrót jest zgodny z profilem. Nazwa oddziału ma w tabeli tylko
+„usuń” (X) — skrót w jej miejscu to jedyne świadome odstępstwo; test pokrycia je wypisuje. Oddział i stacja są liczone
+w obrębie szpitala, numer seryjny w obrębie producenta (ta sama nazwa w dwóch szpitalach = różne skróty).
 
 Ograniczenie: program nie rozpoznaje tekstu wpisanego w piksele (OCR). Chroni przed nim, pomijając typy obiektów, w których
 taki tekst bywa (zrzuty ekranu, SC/OT, `BurnedInAnnotation=YES`). Zwykłe serie MR z reguły nie mają danych wpisanych w obraz — przy nowym źródle danych warto przejrzeć kilka obrazów.

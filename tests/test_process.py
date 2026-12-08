@@ -168,3 +168,107 @@ def test_bad_key_file_is_a_usage_error(tmp_path):
 def test_new_key_file_is_owner_only(tmp_path):
     run_tree(tmp_path)
     assert ((tmp_path / "maps" / KEY_FILE_NAME).stat().st_mode & 0o077) == 0
+
+
+# ── D-009 pkt 1: the anonymizer writes only to a new folder, never into existing data ────────────────────────────
+
+RESEARCH = make_profile("research")
+
+
+def quiet(*a, **kw):
+    return run(*a, log=lambda s: None, **kw)
+
+
+def tree_state(root: Path) -> dict:
+    import hashlib
+
+    return {
+        str(p.relative_to(root)): (p.is_dir(), *(() if p.is_dir() else
+                                                  (p.stat().st_size, p.stat().st_mtime_ns,
+                                                   hashlib.sha256(p.read_bytes()).hexdigest())))
+        for p in sorted(root.rglob("*"))
+    }
+
+
+def test_d009_nonempty_output_refused_nothing_written(tmp_path):
+    inp = make_tree(tmp_path)
+    out, maps = tmp_path / "out", tmp_path / "maps"
+    out.mkdir()
+    (out / ".DS_Store").write_bytes(b"x")  # a hidden file is enough to make it non-empty
+    with pytest.raises(UsageError):
+        quiet(inp, out, maps, RESEARCH)
+    assert [p.name for p in out.iterdir()] == [".DS_Store"]
+    assert not maps.exists()  # no key, no mapping
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert quiet(inp, empty, maps, RESEARCH).saved == 4  # an existing empty folder is fine
+
+
+def test_d009_output_is_a_file_refused(tmp_path):
+    inp = make_tree(tmp_path)
+    target = tmp_path / "out.txt"
+    target.write_text("x")
+    with pytest.raises(UsageError):
+        quiet(inp, target, tmp_path / "maps", RESEARCH)
+    assert target.read_text() == "x"
+
+
+def test_d009_mapping_or_key_inside_input_refused(tmp_path):
+    inp = make_tree(tmp_path)
+    before = tree_state(inp)
+    cases = [(inp / "maps", None), (inp, None), (tmp_path / "maps", inp / "key.txt")]
+    for i, (maps, key) in enumerate(cases):
+        with pytest.raises(UsageError):
+            quiet(inp, tmp_path / f"out{i}", maps, RESEARCH, key_file=key)
+    assert tree_state(inp) == before
+
+
+def test_d009_input_tree_unchanged_after_run(tmp_path):
+    # regression pin: already true before D-009, must stay true
+    inp = make_tree(tmp_path)
+    before = tree_state(inp)
+    summary = quiet(inp, tmp_path / "out", tmp_path / "maps", RESEARCH)
+    assert summary.saved == 4
+    assert tree_state(inp) == before
+
+
+def test_d009_cli_nonempty_output_exit_code_2(tmp_path):
+    inp = make_tree(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "old.txt").write_text("x")
+    assert main([str(inp), str(out), "-m", str(tmp_path / "maps")]) == 2
+    assert [p.name for p in out.iterdir()] == ["old.txt"]
+
+
+# ── D-009 pkt 2: source pseudonyms and their confidential mapping ────────────────────────────────────────────────
+
+
+def test_d009_sources_mapping_file(tmp_path):
+    from .synthetic import mr_dataset, write
+
+    inp = make_tree(tmp_path)
+    # a quarantined file from another hospital must not appear in the mapping
+    write(mr_dataset(instance_number=20, BurnedInAnnotation="YES", InstitutionName="SYNTH QUARANTINED HOSPITAL"),
+          inp / "SYNTHPAT001" / "q" / "IMGQ")
+    out, maps = tmp_path / "out", tmp_path / "maps"
+    quiet(inp, out, maps, RESEARCH)
+    files = list(maps.glob("_sources_CONFIDENTIAL_*.csv"))
+    assert len(files) == 1 and not list(out.rglob("_sources_*"))
+    rows = read_csv(files[0])
+    assert list(rows[0]) == ["Kind", "Scope", "Original", "Pseudonym"]
+    keys = [(r["Kind"], r["Scope"], r["Original"]) for r in rows]
+    assert len(keys) == len(set(keys)) == len({r["Pseudonym"] for r in rows})
+    got = {(r["Kind"], r["Original"]): r for r in rows}
+    assert set(got) == {("institution", "SYNTH HOSPITAL"), ("station", "SYNTHSTATION"), ("device", "SN-SYNTH-42")}
+    assert got[("station", "SYNTHSTATION")]["Scope"] == "SYNTH HOSPITAL"
+    assert got[("device", "SN-SYNTH-42")]["Scope"] == "ACMEVENDOR"
+    inst = got[("institution", "SYNTH HOSPITAL")]["Pseudonym"]
+    datasets = [pydicom.dcmread(p) for p in output_files(out)]
+    assert {d.InstitutionName for d in datasets} == {inst}
+    assert {d.StationName for d in datasets} == {got[("station", "SYNTHSTATION")]["Pseudonym"]}
+
+    quiet(inp, tmp_path / "out2", maps, RESEARCH)  # second run, same key -> same pseudonyms
+    assert {pydicom.dcmread(p).InstitutionName for p in output_files(tmp_path / "out2")} == {inst}
+    quiet(inp, tmp_path / "out3", tmp_path / "maps3", RESEARCH, write_mapping=False)
+    assert not list((tmp_path / "maps3").glob("_sources_*"))

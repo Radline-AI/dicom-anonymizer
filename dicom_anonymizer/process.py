@@ -30,6 +30,7 @@ class Summary:
     errors: int = 0
     patients: int = 0
     mapping_file: Path | None = None
+    sources_file: Path | None = None
     audit_file: Path | None = None
     quarantine_file: Path | None = None
     quarantine_reasons: dict[str, int] = field(default_factory=dict)
@@ -113,28 +114,36 @@ def run(
 ) -> Summary:
     """De-identify every DICOM file under ``input_dir`` into ``output_dir``.
 
-    Confidential files (key, mapping CSV, audit log, quarantine list) go to ``mapping_dir``
+    Confidential files (key, mapping CSVs, audit log, quarantine list) go to ``mapping_dir``
     (default: parent of ``output_dir``), which must not be inside ``output_dir``.
+
+    Existing data is never written to (D-009): ``output_dir`` must be new or empty, and neither the mapping
+    folder nor the key file may lie inside ``input_dir``. All checks run before anything is written.
     """
     inp = Path(input_dir).resolve()
     out = Path(output_dir).resolve()
     mdir = Path(mapping_dir).resolve() if mapping_dir else out.parent
+    kfile = Path(key_file).resolve() if key_file else mdir / KEY_FILE_NAME
     if not inp.is_dir():
         raise UsageError(f"input folder does not exist: {inp}")
     if _inside(out, inp) or _inside(inp, out):
         raise UsageError("input and output folders must not contain each other")
+    if out.exists() and not out.is_dir():
+        raise UsageError(f"output path is a file, not a folder: {out}")
+    if out.exists() and any(out.iterdir()):
+        raise UsageError(f"output folder must be new or empty (existing files are never overwritten): {out}")
     if _inside(mdir, out):
         raise UsageError("mapping folder must be outside the output folder (it holds the re-identification key)")
+    if _inside(mdir, inp) or _inside(kfile, inp):
+        raise UsageError("mapping folder and key file must be outside the input folder (input is never written to)")
     if patient_id_source not in ("folder", "tag"):
         raise UsageError(f"unknown patient id source: {patient_id_source}")
     if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
         raise UsageError("prefix must be alphanumeric (with _ or -)")
 
-    if out.exists() and any(out.iterdir()):
-        log(f"WARNING: output folder is not empty: {out} (files with the same pseudonymous path are overwritten)")
     out.mkdir(parents=True, exist_ok=True)
     mdir.mkdir(parents=True, exist_ok=True)
-    key = load_or_create_key(Path(key_file).resolve() if key_file else mdir / KEY_FILE_NAME, log)
+    key = load_or_create_key(kfile, log)
     pseudo = Pseudonymizer(key, prefix=prefix, legacy_ids=legacy_ids)
 
     log(f"Input:   {inp}")
@@ -151,6 +160,7 @@ def run(
     log(f"Found {len(files)} files.")
 
     patients: dict[str, dict] = {}
+    sources: set[tuple[str, str, str, str]] = set()  # from saved files only
     audit: list[dict] = []
     quarantine: list[dict] = []
     written: dict[Path, str] = {}
@@ -176,7 +186,8 @@ def run(
             else:
                 if pid not in patients:
                     patients[pid] = {"anon_id": anon_id, "shift": pseudo.date_shift(pid) if profile.shift_dates else ""}
-                anonymize_dataset(ds, pid, pseudo, profile)
+                file_sources: set[tuple[str, str, str, str]] = set()
+                anonymize_dataset(ds, pid, pseudo, profile, sources=file_sources)
                 rebuild_file_meta(ds)
                 target_rel = output_relpath(ds, anon_id)
                 if target_rel in written and written[target_rel] != row["hash_in"]:
@@ -187,6 +198,7 @@ def run(
                 written[target_rel] = row["hash_in"]
                 row.update(output=str(target_rel), hash_out=sha256_file(target), status="OK")
                 summary.saved += 1
+                sources |= file_sources
         except Exception as e:  # one bad file must not stop the batch; it is reported, never written
             row.update(status="ERROR", detail=f"{type(e).__name__}: {e}")
             summary.errors += 1
@@ -203,6 +215,12 @@ def run(
             w.writerow(["OriginalPatientID", "AnonymizedID", "DateShiftDays", "IdScheme"])
             for pid, d in patients.items():
                 w.writerow([pid, d["anon_id"], d["shift"], "legacy-sha256" if legacy_ids else "hmac-sha256"])
+        # D-009: which pseudonym is which hospital / department / station / device (normalized originals)
+        summary.sources_file = mdir / f"_sources_CONFIDENTIAL_{ts}.csv"
+        with open(summary.sources_file, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["Kind", "Scope", "Original", "Pseudonym"])
+            w.writerows(sorted(sources))
     summary.audit_file = mdir / f"_audit_log_CONFIDENTIAL_{ts}.csv"
     with open(summary.audit_file, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(audit[0].keys()))
@@ -223,6 +241,8 @@ def run(
         log(f"Errors: {summary.errors} files (see audit log)")
     if summary.mapping_file:
         log(f"Patient mapping: {summary.mapping_file}")
+    if summary.sources_file:
+        log(f"Source mapping:  {summary.sources_file}")
     log(f"Audit log:       {summary.audit_file}")
     log("CONFIDENTIAL files above (and the key) — never share them together with the anonymized data.")
     return summary
