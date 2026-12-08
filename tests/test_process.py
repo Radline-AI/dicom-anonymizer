@@ -220,6 +220,7 @@ def test_d009_mapping_or_key_inside_input_refused(tmp_path):
     for i, (maps, key) in enumerate(cases):
         with pytest.raises(UsageError):
             quiet(inp, tmp_path / f"out{i}", maps, RESEARCH, key_file=key)
+        assert not (tmp_path / f"out{i}").exists()  # refused before anything is created
     assert tree_state(inp) == before
 
 
@@ -272,3 +273,83 @@ def test_d009_sources_mapping_file(tmp_path):
     assert {pydicom.dcmread(p).InstitutionName for p in output_files(tmp_path / "out2")} == {inst}
     quiet(inp, tmp_path / "out3", tmp_path / "maps3", RESEARCH, write_mapping=False)
     assert not list((tmp_path / "maps3").glob("_sources_*"))
+
+
+# ── Review d009-zrodla (2026-12-08), D1–D4 and test gaps ─────────────────────────────────────────────────────────
+
+
+def test_key_file_inside_output_refused(tmp_path):
+    # D1: the key must never land in the folder that is handed over
+    inp = make_tree(tmp_path)
+    out = tmp_path / "out"
+    for key in (out / "key.txt", out):
+        with pytest.raises(UsageError):
+            quiet(inp, out, tmp_path / "maps", RESEARCH, key_file=key)
+        assert not out.exists()
+
+
+def test_same_second_runs_keep_both_confidential_sets(tmp_path, monkeypatch):
+    # D2: a second run finishing in the same second must not overwrite the first run's confidential files
+    import dicom_anonymizer.process as process
+    from datetime import datetime as real_datetime
+
+    from .synthetic import mr_dataset, write
+
+    class FrozenDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime(2026, 12, 8, 12, 0, 0)
+
+    monkeypatch.setattr(process, "datetime", FrozenDatetime)
+    maps = tmp_path / "maps"
+    a, b, c = (tmp_path / x / "in" for x in "abc")
+    write(mr_dataset(InstitutionName="SYNTH HOSPITAL A"), a / "SYNTHPAT001" / "img1")
+    write(mr_dataset(InstitutionName="SYNTH HOSPITAL B", patient_id="SYNTHPID002"), b / "SYNTHPAT002" / "img1")
+    write(mr_dataset(InstitutionName="SYNTH HOSPITAL C", patient_id="SYNTHPID003"), c / "SYNTHPAT003" / "img1")
+    summaries = [quiet(x, tmp_path / f"out_{x.parent.name}", maps, RESEARCH) for x in (a, b, c)]
+    stamps = [s.mapping_file.name.removeprefix("_mapping_CONFIDENTIAL_").removesuffix(".csv") for s in summaries]
+    assert stamps == ["20261208_120000", "20261208_120000_2", "20261208_120000_3"]
+    for s, stamp in zip(summaries, stamps):  # one stamp for every confidential file of a run
+        assert s.sources_file.name == f"_sources_CONFIDENTIAL_{stamp}.csv"
+        assert s.audit_file.name == f"_audit_log_CONFIDENTIAL_{stamp}.csv"
+    originals = {r["Original"] for f in maps.glob("_sources_CONFIDENTIAL_*.csv") for r in read_csv(f)}
+    patients = {r["OriginalPatientID"] for f in maps.glob("_mapping_CONFIDENTIAL_*.csv") for r in read_csv(f)}
+    assert originals >= {"SYNTH HOSPITAL A", "SYNTH HOSPITAL B", "SYNTH HOSPITAL C"}, originals
+    assert patients == {"SYNTHPAT001", "SYNTHPAT002", "SYNTHPAT003"}, patients
+    assert len(list(maps.glob("_audit_log_CONFIDENTIAL_*.csv"))) == 3
+
+
+def test_cli_help_describes_d009_rules():
+    # D3: the GUI shows only these texts
+    helps = {a.dest: a.help or "" for a in build_parser()._actions}
+    assert "input" in helps["mapping_dir"] and "output" in helps["mapping_dir"]
+    assert "source" in helps["no_mapping"].lower()
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    assert "pacjentów i źródeł" in readme  # --no-mapping row
+    assert "napis producenta" in readme  # D4: a changed manufacturer/hospital string gives a new pseudonym
+
+
+def test_error_file_adds_no_source_rows(tmp_path):
+    # rows only from saved files, not from files that end with ERROR (here: output path collision)
+    from .synthetic import mr_dataset, write
+
+    inp = tmp_path / "in"
+    same = dict(SOPInstanceUID="1.2.826.0.1.3680043.10.999.77")
+    write(mr_dataset(InstitutionName="SYNTH HOSPITAL A", **same), inp / "SYNTHPAT001" / "a")
+    write(mr_dataset(InstitutionName="SYNTH HOSPITAL B", **same), inp / "SYNTHPAT001" / "b")  # same target path
+    summary = quiet(inp, tmp_path / "out", tmp_path / "maps", RESEARCH)
+    assert summary.saved == 1 and summary.errors == 1
+    got = {(r["Kind"], r["Original"]) for r in read_csv(summary.sources_file)}
+    assert ("institution", "SYNTH HOSPITAL A") in got and ("institution", "SYNTH HOSPITAL B") not in got
+
+
+def test_polish_mapping_dir_and_utf8_sources(tmp_path):
+    from .synthetic import mr_dataset, write
+
+    inp = tmp_path / "in"
+    write(mr_dataset(SpecificCharacterSet="ISO_IR 192", InstitutionName="Synth Szpital Św. Łukasza",
+                     InstitutionalDepartmentName="Pracownia Żółta"), inp / "SYNTHPAT001" / "img1")
+    summary = quiet(inp, tmp_path / "out", tmp_path / "poufne_źródła_ąęłńóśżź", RESEARCH)
+    got = {(r["Kind"], r["Scope"], r["Original"]) for r in read_csv(summary.sources_file)}
+    assert ("institution", "", "SYNTH SZPITAL ŚW. ŁUKASZA") in got
+    assert ("department", "SYNTH SZPITAL ŚW. ŁUKASZA", "PRACOWNIA ŻÓŁTA") in got
