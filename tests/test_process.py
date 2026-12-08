@@ -325,7 +325,8 @@ def test_cli_help_describes_d009_rules():
     assert "input" in helps["mapping_dir"] and "output" in helps["mapping_dir"]
     assert "source" in helps["no_mapping"].lower()
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    assert "pacjentów i źródeł" in readme  # --no-mapping row
+    no_mapping_row = next(line for line in readme.splitlines() if line.startswith("| `--no-mapping`"))
+    assert "źródeł" in no_mapping_row
     assert "napis producenta" in readme  # D4: a changed manufacturer/hospital string gives a new pseudonym
 
 

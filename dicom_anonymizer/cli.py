@@ -28,7 +28,7 @@ def build_parser(parser: argparse.ArgumentParser | None = None, gui: bool = Fals
     add(
         "--mapping-dir", "-m", default="", widget="DirChooser",
         help="Folder for CONFIDENTIAL files: key, patient and source mapping, audit log (default: parent of output folder). "
-        "Must be outside the output folder.",
+        "Must be outside the output and input folders.",
     )
     add("--prefix", "-p", default="ANON", help="Prefix of pseudonymous patient IDs (default: ANON)")
     add(
@@ -60,7 +60,8 @@ def build_parser(parser: argparse.ArgumentParser | None = None, gui: bool = Fals
     )
     add(
         "--no-mapping", action="store_true",
-        help="Do not write the patient mapping CSV (pseudonyms and date shifts become irreversible without the key).",
+        help="Do not write the patient and source mapping CSVs (pseudonyms and date shifts become irreversible "
+        "without the key).",
     )
     if not gui:
         add("--version", action="version", version=f"dicom-anonymizer {__version__}")
