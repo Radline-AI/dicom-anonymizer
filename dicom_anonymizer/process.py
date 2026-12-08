@@ -68,6 +68,20 @@ def load_or_create_key(key_file: Path, log: Callable[[str], None]) -> bytes:
     return key
 
 
+CONFIDENTIAL_KINDS = ("mapping", "sources", "audit_log", "quarantine_review")
+
+
+def run_stamp(mdir: Path) -> str:
+    """Stamp shared by all confidential files of one run: date and time, then _2, _3 ... if a run that finished
+    in the same second already used it. The files are also opened in exclusive mode, so nothing is overwritten."""
+    base = datetime.now().strftime("%Y%m%d_%H%M%S")
+    stamp, n = base, 1
+    while any((mdir / f"_{kind}_CONFIDENTIAL_{stamp}.csv").exists() for kind in CONFIDENTIAL_KINDS):
+        n += 1
+        stamp = f"{base}_{n}"
+    return stamp
+
+
 def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
@@ -132,8 +146,8 @@ def run(
         raise UsageError(f"output path is a file, not a folder: {out}")
     if out.exists() and any(out.iterdir()):
         raise UsageError(f"output folder must be new or empty (existing files are never overwritten): {out}")
-    if _inside(mdir, out):
-        raise UsageError("mapping folder must be outside the output folder (it holds the re-identification key)")
+    if _inside(mdir, out) or _inside(kfile, out):
+        raise UsageError("mapping folder and key file must be outside the output folder (re-identification key)")
     if _inside(mdir, inp) or _inside(kfile, inp):
         raise UsageError("mapping folder and key file must be outside the input folder (input is never written to)")
     if patient_id_source not in ("folder", "tag"):
@@ -207,28 +221,28 @@ def run(
         log(f"Processing file {i}/{len(files)} ({int(i / len(files) * 100)}%)")
 
     summary.patients = len(patients)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = run_stamp(mdir)
     if write_mapping:
         summary.mapping_file = mdir / f"_mapping_CONFIDENTIAL_{ts}.csv"
-        with open(summary.mapping_file, "w", newline="", encoding="utf-8") as f:
+        with open(summary.mapping_file, "x", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["OriginalPatientID", "AnonymizedID", "DateShiftDays", "IdScheme"])
             for pid, d in patients.items():
                 w.writerow([pid, d["anon_id"], d["shift"], "legacy-sha256" if legacy_ids else "hmac-sha256"])
         # D-009: which pseudonym is which hospital / department / station / device (normalized originals)
         summary.sources_file = mdir / f"_sources_CONFIDENTIAL_{ts}.csv"
-        with open(summary.sources_file, "w", newline="", encoding="utf-8") as f:
+        with open(summary.sources_file, "x", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["Kind", "Scope", "Original", "Pseudonym"])
             w.writerows(sorted(sources))
     summary.audit_file = mdir / f"_audit_log_CONFIDENTIAL_{ts}.csv"
-    with open(summary.audit_file, "w", newline="", encoding="utf-8") as f:
+    with open(summary.audit_file, "x", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(audit[0].keys()))
         w.writeheader()
         w.writerows(audit)
     if quarantine:
         summary.quarantine_file = mdir / f"_quarantine_review_CONFIDENTIAL_{ts}.csv"
-        with open(summary.quarantine_file, "w", newline="", encoding="utf-8") as f:
+        with open(summary.quarantine_file, "x", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=["source", "reason"])
             w.writeheader()
             w.writerows(quarantine)

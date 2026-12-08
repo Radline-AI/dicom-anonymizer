@@ -76,7 +76,7 @@ DICOM-Anonymizer.exe WEJSCIE WYJSCIE -m POUFNE [opcje]
 | `--legacy-ids` | wył. | pseudonimy i przesunięcia dat jak w wersji 1.x (SHA-256 bez klucza) — tylko do ponownej anonimizacji danych, które już mają pseudonimy z v1 |
 | `--patient-id-source folder\|tag` | `folder` | skąd ID pacjenta: nazwa podkatalogu (pliki leżące bezpośrednio w wejściu: tag PatientID) albo zawsze tag PatientID |
 | `--allow-secondary` | wył. | zapisuj też zrzuty ekranu SC/OT |
-| `--no-mapping` | wył. | nie zapisuj pliku mapowania (bez klucza pseudonimizacja staje się nieodwracalna) |
+| `--no-mapping` | wył. | nie zapisuj plików mapowania pacjentów i źródeł (bez klucza pseudonimizacja staje się nieodwracalna) |
 | `--prefix` | `ANON` | przedrostek pseudonimu |
 
 Kod wyjścia: `0` — wszystko zapisane albo świadomie pominięte, `1` — błędy części plików (patrz dziennik), `2` — złe argumenty
@@ -101,7 +101,9 @@ W pliku wynikowym: `PatientIdentityRemoved=YES`, `DeidentificationMethod`, `Deid
 Skróty źródła (`+SP` w `DeidentificationMethod`, decyzja D-009 projektu): dla nazwy szpitala, nazwy stacji i numeru
 seryjnego tabela dopuszcza wartość zastępczą (D), więc skrót jest zgodny z profilem. Nazwa oddziału ma w tabeli tylko
 „usuń” (X) — skrót w jej miejscu to jedyne świadome odstępstwo; test pokrycia je wypisuje. Oddział i stacja są liczone
-w obrębie szpitala, numer seryjny w obrębie producenta (ta sama nazwa w dwóch szpitalach = różne skróty).
+w obrębie szpitala, numer seryjny w obrębie producenta (ta sama nazwa w dwóch szpitalach = różne skróty). Skrót liczony
+jest z napisu w pliku: inny napis producenta albo szpitala (np. „SIEMENS” i „Siemens Healthineers” po aktualizacji
+aparatu) daje inny skrót — które skróty to jedno źródło, widać w `_sources_CONFIDENTIAL_*`.
 
 Ograniczenie: program nie rozpoznaje tekstu wpisanego w piksele (OCR). Chroni przed nim, pomijając typy obiektów, w których
 taki tekst bywa (zrzuty ekranu, SC/OT, `BurnedInAnnotation=YES`). Zwykłe serie MR z reguły nie mają danych wpisanych w obraz — przy nowym źródle danych warto przejrzeć kilka obrazów.

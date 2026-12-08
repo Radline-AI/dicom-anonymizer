@@ -337,3 +337,18 @@ def test_d009_method_text_declares_source_pseudonyms():
         text = anon(mr_dataset(), prof).DeidentificationMethod
         assert "+SP" in text.split(";")[0] and len(text) <= 64, text
         assert text.endswith(f"dicom-anonymizer {__version__}"), text
+
+
+@pytest.mark.parametrize("kw", ["InstitutionalDepartmentName", "DeviceSerialNumber"])
+def test_d009_nested_department_and_device(kw):
+    from pydicom.dataset import Dataset
+
+    ds = with_dept()
+    item = Dataset()
+    item.ReferencedSOPClassUID = MRImageStorage
+    item.ReferencedSOPInstanceUID = "1.2.826.0.1.3680043.10.999.8"
+    setattr(item, kw, ds.get(kw))
+    ds.ReferencedImageSequence = [item]
+    out = anon(ds)
+    assert re.fullmatch(SOURCE_FORMAT[kw], str(out.get(kw))), out.get(kw)
+    assert out.ReferencedImageSequence[0].get(kw) == out.get(kw)
