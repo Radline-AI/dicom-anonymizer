@@ -1,6 +1,6 @@
 [project]
 name = "dicom-anonymizer"
-version = "2.0.0"
+version = "2.1.0"
 description = "DICOM de-identification per DICOM PS3.15 (Basic Profile + research options): CLI, GUI and Windows exe"
 authors = [
     {name = "milySW", email = "milosz.gajowczyk@gmail.com"}

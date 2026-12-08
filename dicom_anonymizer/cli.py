@@ -24,10 +24,10 @@ def build_parser(parser: argparse.ArgumentParser | None = None, gui: bool = Fals
         p.add_argument(*args, **kwargs)
 
     add("input", help="Folder with original DICOM files (one subfolder per patient)", widget="DirChooser")
-    add("output", help="Folder for de-identified files (empty folder recommended)", widget="DirChooser")
+    add("output", help="New or empty folder for de-identified files (a non-empty folder is refused)", widget="DirChooser")
     add(
         "--mapping-dir", "-m", default="", widget="DirChooser",
-        help="Folder for CONFIDENTIAL files: key, patient mapping, audit log (default: parent of output folder). "
+        help="Folder for CONFIDENTIAL files: key, patient and source mapping, audit log (default: parent of output folder). "
         "Must be outside the output folder.",
     )
     add("--prefix", "-p", default="ANON", help="Prefix of pseudonymous patient IDs (default: ANON)")
