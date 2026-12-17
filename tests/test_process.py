@@ -324,7 +324,10 @@ def test_cli_help_describes_d009_rules():
     helps = {a.dest: a.help or "" for a in build_parser()._actions}
     assert "input" in helps["mapping_dir"] and "output" in helps["mapping_dir"]
     assert "source" in helps["no_mapping"].lower()
+    assert "outside the output and input" in helps["key_file"]
     readme = (REPO / "README.md").read_text(encoding="utf-8")
+    key_row = next(line for line in readme.splitlines() if line.startswith("| `--key-file"))
+    assert "poza output i input" in key_row
     no_mapping_row = next(line for line in readme.splitlines() if line.startswith("| `--no-mapping`"))
     assert "źródeł" in no_mapping_row
     assert "napis producenta" in readme  # D4: a changed manufacturer/hospital string gives a new pseudonym
@@ -354,3 +357,91 @@ def test_polish_mapping_dir_and_utf8_sources(tmp_path):
     got = {(r["Kind"], r["Scope"], r["Original"]) for r in read_csv(summary.sources_file)}
     assert ("institution", "", "SYNTH SZPITAL ŚW. ŁUKASZA") in got
     assert ("department", "SYNTH SZPITAL ŚW. ŁUKASZA", "PRACOWNIA ŻÓŁTA") in got
+
+
+# -- review d009-uwagi: the key file is checked before anything is created; exclusive mode pinned --------------------
+
+
+@pytest.mark.parametrize("content", ["OriginalPatientID,AnonymizedID\nSYNTHPAT001,ANON_1\n", "abcd\n", "", "zażółć\n"])
+@pytest.mark.parametrize("default_place", [False, True])
+def test_bad_key_file_refused_before_any_folder_is_created(tmp_path, capsys, content, default_place):
+    # e.g. the mapping CSV picked by mistake in the GUI file chooser
+    inp, out, maps = make_tree(tmp_path), tmp_path / "out", tmp_path / "maps"
+    key = maps / KEY_FILE_NAME if default_place else tmp_path / "wrong_file.csv"
+    key.parent.mkdir(exist_ok=True)
+    key.write_text(content, encoding="utf-8")
+    before = tree_state(tmp_path)
+    args = [str(inp), str(out), "-m", str(maps)] + ([] if default_place else ["--key-file", str(key)])
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and len(err.splitlines()) == 1
+    assert "SYNTHPAT001" not in err and "OriginalPatientID" not in err  # never echo the content
+    assert not out.exists() and maps.exists() == default_place
+    assert tree_state(tmp_path) == before
+
+
+def test_key_file_that_is_a_folder_is_a_usage_error(tmp_path):
+    inp, out, maps = make_tree(tmp_path), tmp_path / "out", tmp_path / "maps"
+    folder = tmp_path / "keys"
+    folder.mkdir()
+    assert main([str(inp), str(out), "-m", str(maps), "--key-file", str(folder)]) == 2
+    assert not out.exists() and not maps.exists() and not any(folder.iterdir())
+
+
+def test_unreadable_key_file_is_a_usage_error(tmp_path, monkeypatch):
+    inp, out, maps = make_tree(tmp_path), tmp_path / "out", tmp_path / "maps"
+    key = tmp_path / "key.txt"
+    key.write_text("ab" * 32 + "\n", encoding="ascii")
+    real_read_text = Path.read_text
+
+    def read_text(self, *a, **kw):
+        if self.name == "key.txt":
+            raise PermissionError(13, "Permission denied")
+        return real_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    with pytest.raises(UsageError):
+        quiet(inp, out, maps, RESEARCH, key_file=key)
+    assert not out.exists() and not maps.exists()
+
+
+def test_exclusive_open_never_overwrites_confidential_files(tmp_path, monkeypatch):
+    # race: another run takes the same stamp after run_stamp() checked it -> an error, never an overwrite
+    import dicom_anonymizer.process as process
+
+    inp, maps = make_tree(tmp_path), tmp_path / "maps"
+    maps.mkdir()
+    monkeypatch.setattr(process, "run_stamp", lambda mdir: "20261208_120000")
+    for i, kind in enumerate(process.CONFIDENTIAL_KINDS):
+        old = maps / f"_{kind}_CONFIDENTIAL_20261208_120000.csv"
+        old.write_text("OLD RUN\n", encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            quiet(inp, tmp_path / f"out{i}", maps, RESEARCH)
+        assert old.read_text(encoding="utf-8") == "OLD RUN\n", kind
+        for f in maps.glob("_*_CONFIDENTIAL_*.csv"):
+            f.unlink()
+
+
+def test_same_second_no_mapping_runs_keep_both_audit_logs(tmp_path, monkeypatch):
+    # with --no-mapping only the audit log carries the stamp
+    import dicom_anonymizer.process as process
+    from datetime import datetime as real_datetime
+
+    from .synthetic import mr_dataset, write
+
+    class FrozenDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return real_datetime(2026, 12, 8, 12, 0, 0)
+
+    monkeypatch.setattr(process, "datetime", FrozenDatetime)
+    maps = tmp_path / "maps"
+    a, b = tmp_path / "a" / "in", tmp_path / "b" / "in"
+    write(mr_dataset(), a / "SYNTHPAT001" / "img1")
+    write(mr_dataset(patient_id="SYNTHPID002"), b / "SYNTHPAT002" / "img1")
+    s1 = quiet(a, tmp_path / "out_a", maps, RESEARCH, write_mapping=False)
+    s2 = quiet(b, tmp_path / "out_b", maps, RESEARCH, write_mapping=False)
+    assert s1.audit_file.name == "_audit_log_CONFIDENTIAL_20261208_120000.csv"
+    assert s2.audit_file.name == "_audit_log_CONFIDENTIAL_20261208_120000_2.csv"
+    assert "SYNTHPAT001" in s1.audit_file.read_text(encoding="utf-8")
+    assert "SYNTHPAT002" in s2.audit_file.read_text(encoding="utf-8")
