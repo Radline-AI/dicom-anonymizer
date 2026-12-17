@@ -50,15 +50,25 @@ def find_dicoms(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.is_file() and is_dicom_file(p))
 
 
-def load_or_create_key(key_file: Path, log: Callable[[str], None]) -> bytes:
-    if key_file.exists():
-        try:
-            key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
-        except (ValueError, UnicodeDecodeError) as e:
-            raise UsageError(f"key file {key_file} is not a hex key: {type(e).__name__}") from None
-        if len(key) < 16:
-            raise UsageError(f"key file {key_file} is too short")
-        return key
+def load_key(key_file: Path) -> bytes | None:
+    """Key from an existing file, or None if there is no such file yet. Writes nothing. Errors never quote the
+    content: the user may have picked a patient mapping by mistake."""
+    try:
+        if not key_file.exists():
+            return None
+        if not key_file.is_file():
+            raise UsageError(f"key file path is not a file: {key_file}")
+        key = bytes.fromhex(key_file.read_text(encoding="ascii").strip())
+    except OSError as e:
+        raise UsageError(f"key file {key_file} cannot be read: {type(e).__name__}") from None
+    except ValueError as e:  # includes UnicodeDecodeError
+        raise UsageError(f"key file {key_file} is not a hex key: {type(e).__name__}") from None
+    if len(key) < 16:
+        raise UsageError(f"key file {key_file} is too short")
+    return key
+
+
+def create_key(key_file: Path, log: Callable[[str], None]) -> bytes:
     key_file.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
     fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)  # owner-only where the OS supports it
@@ -132,7 +142,8 @@ def run(
     (default: parent of ``output_dir``), which must not be inside ``output_dir``.
 
     Existing data is never written to (D-009): ``output_dir`` must be new or empty, and neither the mapping
-    folder nor the key file may lie inside ``input_dir``. All checks run before anything is written.
+    folder nor the key file may lie inside ``input_dir``. All checks, including reading an existing key file, run
+    before anything is written.
     """
     inp = Path(input_dir).resolve()
     out = Path(output_dir).resolve()
@@ -154,10 +165,12 @@ def run(
         raise UsageError(f"unknown patient id source: {patient_id_source}")
     if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
         raise UsageError("prefix must be alphanumeric (with _ or -)")
+    key = load_key(kfile)
 
     out.mkdir(parents=True, exist_ok=True)
     mdir.mkdir(parents=True, exist_ok=True)
-    key = load_or_create_key(kfile, log)
+    if key is None:
+        key = create_key(kfile, log)
     pseudo = Pseudonymizer(key, prefix=prefix, legacy_ids=legacy_ids)
 
     log(f"Input:   {inp}")

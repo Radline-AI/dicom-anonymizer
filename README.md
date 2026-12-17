@@ -72,7 +72,7 @@ DICOM-Anonymizer.exe WEJSCIE WYJSCIE -m POUFNE [opcje]
 |---|---|---|
 | `--profile research\|basic` | `research` | `research`: Basic Profile + płeć/wiek + przesunięte daty + oczyszczone opisy. `basic`: sam Basic Profile (bez płci, wieku, dat i opisów) |
 | `--dates shift\|remove` | wg profilu | przesunąć daty (odwracalne z plikiem mapowania) albo usunąć |
-| `--key-file PLIK` | `POUFNE/_anonymizer_KEY_CONFIDENTIAL.txt` | klucz pseudonimów (tworzony przy pierwszym uruchomieniu) |
+| `--key-file PLIK` | `POUFNE/_anonymizer_KEY_CONFIDENTIAL.txt` | klucz pseudonimów (tworzony przy pierwszym uruchomieniu); musi leżeć poza output i input |
 | `--legacy-ids` | wył. | pseudonimy i przesunięcia dat jak w wersji 1.x (SHA-256 bez klucza) — tylko do ponownej anonimizacji danych, które już mają pseudonimy z v1 |
 | `--patient-id-source folder\|tag` | `folder` | skąd ID pacjenta: nazwa podkatalogu (pliki leżące bezpośrednio w wejściu: tag PatientID) albo zawsze tag PatientID |
 | `--allow-secondary` | wył. | zapisuj też zrzuty ekranu SC/OT |
