@@ -43,7 +43,7 @@ def build_parser(parser: argparse.ArgumentParser | None = None, gui: bool = Fals
     add(
         "--key-file", default="", widget="FileChooser",
         help="Key file for pseudonyms (default: <mapping-dir>/_anonymizer_KEY_CONFIDENTIAL.txt, created if missing). "
-        "Same key = same pseudonyms across runs.",
+        "Same key = same pseudonyms across runs. Must be outside the output and input folders.",
     )
     add(
         "--legacy-ids", action="store_true",
