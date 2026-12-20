@@ -41,7 +41,7 @@ def test_s8_no_input_names_in_output_paths(tmp_path):
     assert summary.saved == 4 and len(files) == 4
     for f in files:
         rel = str(f.relative_to(out))
-        assert "SYNTH" not in rel and "2024" not in rel, rel
+        assert "SYNTH" not in rel and "20240115" not in rel, rel  # "2024" alone can occur in a hash
         assert f.suffix == ".dcm"
 
 
@@ -453,6 +453,7 @@ def test_same_second_no_mapping_runs_keep_both_audit_logs(tmp_path, monkeypatch)
 @pytest.mark.parametrize("out_arg, maps_arg, key_arg", [
     ("out", "file.txt", None),
     ("out", "file.txt/sub", None),
+    ("out", "file.txt", "keys/key.txt"),  # only the mapping folder check refuses this one
     ("out", "maps", "file.txt/key.txt"),
     ("out", "maps", "file.txt/sub/key.txt"),
     ("file.txt/sub", "maps", None),
@@ -468,6 +469,29 @@ def test_file_in_the_way_of_a_folder_refused_before_anything_is_created(tmp_path
     err = capsys.readouterr().err
     assert err.startswith("ERROR: ") and len(err.splitlines()) == 1
     assert err.rstrip().endswith(str(blocker.resolve()))  # names the file in the way, not only the path the user gave
+    assert tree_state(tmp_path) == before
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX permissions")
+@pytest.mark.parametrize("maps_arg, key_arg", [
+    ("locked/sub", None),  # a default key exists there
+    ("locked/new", None),
+    ("maps", "locked/sub/key.txt"),
+])
+def test_folder_without_access_is_a_usage_error(tmp_path, capsys, maps_arg, key_arg):
+    inp, locked = make_tree(tmp_path), tmp_path / "locked"
+    (locked / "sub").mkdir(parents=True)
+    for name in (KEY_FILE_NAME, "key.txt"):
+        (locked / "sub" / name).write_text("ab" * 32 + "\n", encoding="ascii")
+    before = tree_state(tmp_path)
+    args = [str(inp), str(tmp_path / "out"), "-m", str(tmp_path / maps_arg)]
+    locked.chmod(0)
+    try:
+        code = main(args + (["--key-file", str(tmp_path / key_arg)] if key_arg else []))
+    finally:
+        locked.chmod(0o700)
+    err = capsys.readouterr().err
+    assert code == 2 and err.startswith("ERROR: ") and len(err.splitlines()) == 1
     assert tree_state(tmp_path) == before
 
 
