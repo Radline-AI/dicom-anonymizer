@@ -96,6 +96,14 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
+def _check_folder(folder: Path, what: str) -> None:
+    """Refuse a folder that cannot be created because a file stands in its place or in place of a parent folder.
+    Looks at the nearest existing path: the OS error for creating ``file/sub`` differs between Windows and Linux."""
+    nearest = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    if nearest is not None and not nearest.is_dir():
+        raise UsageError(f"{what} cannot be created or used, a file is in the way: {nearest}")
+
+
 def _short(uid: str, n: int) -> str:
     return hashlib.sha256(str(uid).encode()).hexdigest()[:n]
 
@@ -153,12 +161,15 @@ def run(
         raise UsageError(f"input folder does not exist: {inp}")
     if _inside(out, inp) or _inside(inp, out):
         raise UsageError("input and output folders must not contain each other")
-    if out.exists() and not out.is_dir():
-        raise UsageError(f"output path is a file, not a folder: {out}")
+    _check_folder(out, "output folder")
+    _check_folder(mdir, "mapping folder")
+    _check_folder(kfile.parent, "folder of the key file")
     if out.exists() and any(out.iterdir()):
         raise UsageError(f"output folder must be new or empty (existing files are never overwritten): {out}")
     if _inside(mdir, out) or _inside(kfile, out):
         raise UsageError("mapping folder and key file must be outside the output folder (re-identification key)")
+    if _inside(mdir, kfile) or _inside(out, kfile):
+        raise UsageError(f"key file must be a file, not the mapping or output folder or a folder above them: {kfile}")
     if _inside(mdir, inp) or _inside(kfile, inp):
         raise UsageError("mapping folder and key file must be outside the input folder (input is never written to)")
     if patient_id_source not in ("folder", "tag"):
