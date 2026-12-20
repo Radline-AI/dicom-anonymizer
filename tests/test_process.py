@@ -608,20 +608,54 @@ def test_folder_without_delete_right_still_works(tmp_path, monkeypatch, locked_a
     # e.g. NTFS "Write" without "Modify": the program itself never deletes anything, so the run must go on
     inp, locked, messages = make_tree(tmp_path), (tmp_path / locked_arg).resolve(), []
     locked.mkdir()
-    real_unlink = Path.unlink
-
-    def unlink(self, *a, **kw):
-        if self.parent == locked:
-            raise PermissionError(13, "Permission denied")
-        return real_unlink(self, *a, **kw)
-
-    monkeypatch.setattr(Path, "unlink", unlink)
+    deny_delete(monkeypatch, locked)
     summary = run(inp, tmp_path / "out", tmp_path / "maps", RESEARCH, key_file=tmp_path / "keys" / "key.txt",
                   log=messages.append)
     assert summary.saved == 4 and summary.mapping_file.exists()
     left = [p for p in locked.iterdir() if p.name.startswith("_write_test_")]
     assert len(left) == 1 and left[0].stat().st_size == 0
     assert any(str(left[0]) in m for m in messages)  # the user is told which file to remove
+
+
+def deny_delete(monkeypatch, folder: Path) -> None:
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **kw):
+        if self.parent == folder:
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_default_key_place_is_write_tested_once(tmp_path, monkeypatch):
+    inp, maps = make_tree(tmp_path), (tmp_path / "maps").resolve()
+    maps.mkdir()
+    deny_delete(monkeypatch, maps)
+    assert main([str(inp), str(tmp_path / "out"), "-m", str(maps)]) == 0
+    assert len([p for p in maps.iterdir() if p.name.startswith("_write_test_")]) == 1
+
+
+@pytest.mark.parametrize("locked_arg", ["maps", "keys"])
+def test_refusal_leaves_no_write_test_file_in_the_output_folder(tmp_path, monkeypatch, locked_arg):
+    # a file left there would make the corrected second run fail with "output folder must be new or empty"
+    inp, out, locked = make_tree(tmp_path), (tmp_path / "out").resolve(), (tmp_path / locked_arg).resolve()
+    out.mkdir()
+    locked.mkdir()
+    deny_delete(monkeypatch, out)
+    real_open = os.open
+
+    def os_open(path, *a, **kw):
+        if Path(path).parent == locked:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **kw)
+
+    args = [str(inp), str(out), "-m", str(tmp_path / "maps"), "--key-file", str(tmp_path / "keys" / "key.txt")]
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", os_open)
+        assert main(args) == 2
+    assert not any(out.iterdir())
+    assert main(args) == 0  # rights fixed, same command
 
 
 @pytest.mark.parametrize("out_arg, maps_arg, key_arg", [
