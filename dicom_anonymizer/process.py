@@ -99,7 +99,10 @@ def _inside(child: Path, parent: Path) -> bool:
 def _check_folder(folder: Path, what: str) -> None:
     """Refuse a folder that cannot be created because a file stands in its place or in place of a parent folder.
     Looks at the nearest existing path: the OS error for creating ``file/sub`` differs between Windows and Linux."""
-    nearest = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    try:
+        nearest = next((p for p in (folder, *folder.parents) if p.exists()), None)
+    except OSError as e:
+        raise UsageError(f"{what} {folder} cannot be accessed: {type(e).__name__}") from None
     if nearest is not None and not nearest.is_dir():
         raise UsageError(f"{what} cannot be created or used, a file is in the way: {nearest}")
 
