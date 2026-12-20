@@ -11,7 +11,7 @@ import pytest
 from pydicom.uid import MRImageStorage
 
 from dicom_anonymizer.cli import build_parser, main
-from dicom_anonymizer.core import make_profile
+from dicom_anonymizer.core import Pseudonymizer, make_profile
 from dicom_anonymizer.process import KEY_FILE_NAME, UsageError, run
 
 from .synthetic import make_tree
@@ -41,7 +41,7 @@ def test_s8_no_input_names_in_output_paths(tmp_path):
     assert summary.saved == 4 and len(files) == 4
     for f in files:
         rel = str(f.relative_to(out))
-        assert "SYNTH" not in rel and "2024" not in rel, rel
+        assert "SYNTH" not in rel and "20240115" not in rel, rel  # "2024" alone can occur in a hash
         assert f.suffix == ".dcm"
 
 
@@ -445,3 +445,97 @@ def test_same_second_no_mapping_runs_keep_both_audit_logs(tmp_path, monkeypatch)
     assert s2.audit_file.name == "_audit_log_CONFIDENTIAL_20261208_120000_2.csv"
     assert "SYNTHPAT001" in s1.audit_file.read_text(encoding="utf-8")
     assert "SYNTHPAT002" in s2.audit_file.read_text(encoding="utf-8")
+
+
+# -- review plik-klucza: a file where a folder is needed; valid explicit key and non-ASCII wrong key pinned ----------
+
+
+@pytest.mark.parametrize("out_arg, maps_arg, key_arg", [
+    ("out", "file.txt", None),
+    ("out", "file.txt/sub", None),
+    ("out", "file.txt", "keys/key.txt"),  # only the mapping folder check refuses this one
+    ("out", "maps", "file.txt/key.txt"),
+    ("out", "maps", "file.txt/sub/key.txt"),
+    ("file.txt/sub", "maps", None),
+    ("file.txt", "maps", None),  # refused before this change as well
+])
+def test_file_in_the_way_of_a_folder_refused_before_anything_is_created(tmp_path, capsys, out_arg, maps_arg, key_arg):
+    # e.g. -m completed by the shell to a file name
+    inp, blocker = make_tree(tmp_path), tmp_path / "file.txt"
+    blocker.write_text("x", encoding="utf-8")
+    before = tree_state(tmp_path)
+    args = [str(inp), str(tmp_path / out_arg), "-m", str(tmp_path / maps_arg)]
+    assert main(args + (["--key-file", str(tmp_path / key_arg)] if key_arg else [])) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and len(err.splitlines()) == 1
+    assert err.rstrip().endswith(str(blocker.resolve()))  # names the file in the way, not only the path the user gave
+    assert tree_state(tmp_path) == before
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX permissions")
+@pytest.mark.parametrize("maps_arg, key_arg", [
+    ("locked/sub", None),  # a default key exists there
+    ("locked/new", None),
+    ("maps", "locked/sub/key.txt"),
+])
+def test_folder_without_access_is_a_usage_error(tmp_path, capsys, maps_arg, key_arg):
+    inp, locked = make_tree(tmp_path), tmp_path / "locked"
+    (locked / "sub").mkdir(parents=True)
+    for name in (KEY_FILE_NAME, "key.txt"):
+        (locked / "sub" / name).write_text("ab" * 32 + "\n", encoding="ascii")
+    before = tree_state(tmp_path)
+    args = [str(inp), str(tmp_path / "out"), "-m", str(tmp_path / maps_arg)]
+    locked.chmod(0)
+    try:
+        code = main(args + (["--key-file", str(tmp_path / key_arg)] if key_arg else []))
+    finally:
+        locked.chmod(0o700)
+    err = capsys.readouterr().err
+    assert code == 2 and err.startswith("ERROR: ") and len(err.splitlines()) == 1
+    assert tree_state(tmp_path) == before
+
+
+@pytest.mark.parametrize("out_arg, maps_arg, key_arg", [
+    ("out", "maps", "maps"),
+    ("out", "new/maps", "new"),
+    ("new/out", "maps", "new"),
+    ("out", "maps", "out"),  # refused before this change as well
+])
+def test_key_file_path_that_is_to_become_a_folder_refused(tmp_path, capsys, out_arg, maps_arg, key_arg):
+    # --key-file taken for a folder: the run would create that folder itself and then fail to create the key
+    inp = make_tree(tmp_path)
+    before = tree_state(tmp_path)
+    args = [str(inp), str(tmp_path / out_arg), "-m", str(tmp_path / maps_arg), "--key-file", str(tmp_path / key_arg)]
+    assert main(args) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and len(err.splitlines()) == 1
+    assert tree_state(tmp_path) == before
+
+
+def test_missing_nested_folders_are_created(tmp_path):
+    inp, out, maps = make_tree(tmp_path), tmp_path / "a" / "b" / "out", tmp_path / "c" / "d" / "maps"
+    key = tmp_path / "e" / "f" / "key.txt"
+    assert main([str(inp), str(out), "-m", str(maps), "--key-file", str(key)]) == 0
+    assert len(output_files(out)) == 4 and key.is_file() and not (maps / KEY_FILE_NAME).exists()
+
+
+def test_non_ascii_mapping_as_key_never_echoed(tmp_path, capsys):
+    # repr(UnicodeDecodeError) quotes the whole file, so the message may carry only the exception type
+    key = tmp_path / "wrong.csv"
+    key.write_text("OriginalPatientID,AnonymizedID\nSYNTHPAT001 ŻÓŁĆ,ANON_1\n", encoding="utf-8")
+    args = [str(make_tree(tmp_path)), str(tmp_path / "out"), "-m", str(tmp_path / "maps"), "--key-file", str(key)]
+    assert main(args) == 2
+    streams = capsys.readouterr()
+    for text in (streams.out, streams.err):
+        assert "SYNTHPAT001" not in text and "OriginalPatientID" not in text
+
+
+def test_explicit_key_file_is_used_and_unchanged(tmp_path):
+    inp, maps, key = make_tree(tmp_path), tmp_path / "maps", tmp_path / "keys" / "key.txt"
+    key.parent.mkdir()
+    key.write_text("ab" * 32 + "\n", encoding="ascii")
+    before = tree_state(key.parent)
+    assert main([str(inp), str(tmp_path / "out"), "-m", str(maps), "--key-file", str(key)]) == 0
+    assert tree_state(key.parent) == before and not (maps / KEY_FILE_NAME).exists()
+    got = {r["OriginalPatientID"]: r["AnonymizedID"] for r in read_csv(next(maps.glob("_mapping_CONFIDENTIAL_*.csv")))}
+    assert got["SYNTHPAT001"] == Pseudonymizer(bytes.fromhex("ab" * 32), prefix="ANON").patient_id("SYNTHPAT001")
