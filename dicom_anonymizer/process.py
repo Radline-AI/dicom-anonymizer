@@ -201,10 +201,10 @@ def run(
     if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
         raise UsageError("prefix must be alphanumeric (with _ or -)")
     key = load_key(kfile)
-    _check_writable(out, "output folder", log)
     _check_writable(mdir, "mapping folder", log)
-    if key is None:  # an existing key may be on a read-only medium
+    if key is None and kfile.parent != mdir:  # an existing key may be on a read-only medium
         _check_writable(kfile.parent, "folder of the key file", log)
+    _check_writable(out, "output folder", log)  # last: a test file that stays there would block the next run
 
     out.mkdir(parents=True, exist_ok=True)
     mdir.mkdir(parents=True, exist_ok=True)
