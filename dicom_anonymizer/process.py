@@ -107,6 +107,23 @@ def _check_folder(folder: Path, what: str) -> None:
         raise UsageError(f"{what} cannot be created or used, a file is in the way: {nearest}")
 
 
+def _check_writable(folder: Path, what: str, log: Callable[[str], None]) -> None:
+    """Create and remove an empty file in an existing folder, so that missing rights are found before the run and
+    not after it, when the mapping can no longer be saved. No ``tempfile``: on Windows it may retry instead of failing.
+    A folder where files can be created but not deleted is good enough: the run itself deletes nothing."""
+    if not folder.exists():
+        return
+    probe = folder / f"_write_test_{secrets.token_hex(8)}"
+    try:
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError as e:
+        raise UsageError(f"{what} {folder} is not writable: {type(e).__name__}") from None
+    try:
+        probe.unlink()
+    except OSError as e:
+        log(f"Empty write test file could not be removed ({type(e).__name__}), you can delete it: {probe}")
+
+
 def _short(uid: str, n: int) -> str:
     return hashlib.sha256(str(uid).encode()).hexdigest()[:n]
 
@@ -154,7 +171,7 @@ def run(
 
     Existing data is never written to (D-009): ``output_dir`` must be new or empty, and neither the mapping
     folder nor the key file may lie inside ``input_dir``. All checks, including reading an existing key file, run
-    before anything is written.
+    before anything is written, except for an empty write test file, removed at once.
     """
     inp = Path(input_dir).resolve()
     out = Path(output_dir).resolve()
@@ -167,7 +184,11 @@ def run(
     _check_folder(out, "output folder")
     _check_folder(mdir, "mapping folder")
     _check_folder(kfile.parent, "folder of the key file")
-    if out.exists() and any(out.iterdir()):
+    try:
+        out_in_use = out.exists() and any(out.iterdir())
+    except OSError as e:
+        raise UsageError(f"output folder {out} cannot be accessed: {type(e).__name__}") from None
+    if out_in_use:
         raise UsageError(f"output folder must be new or empty (existing files are never overwritten): {out}")
     if _inside(mdir, out) or _inside(kfile, out):
         raise UsageError("mapping folder and key file must be outside the output folder (re-identification key)")
@@ -180,6 +201,10 @@ def run(
     if not prefix or not prefix.replace("_", "").replace("-", "").isalnum():
         raise UsageError("prefix must be alphanumeric (with _ or -)")
     key = load_key(kfile)
+    _check_writable(mdir, "mapping folder", log)
+    if key is None and kfile.parent != mdir:  # an existing key may be on a read-only medium
+        _check_writable(kfile.parent, "folder of the key file", log)
+    _check_writable(out, "output folder", log)  # last: a test file that stays there would block the next run
 
     out.mkdir(parents=True, exist_ok=True)
     mdir.mkdir(parents=True, exist_ok=True)

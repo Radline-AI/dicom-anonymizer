@@ -539,3 +539,160 @@ def test_explicit_key_file_is_used_and_unchanged(tmp_path):
     assert tree_state(key.parent) == before and not (maps / KEY_FILE_NAME).exists()
     got = {r["OriginalPatientID"]: r["AnonymizedID"] for r in read_csv(next(maps.glob("_mapping_CONFIDENTIAL_*.csv")))}
     assert got["SYNTHPAT001"] == Pseudonymizer(bytes.fromhex("ab" * 32), prefix="ANON").patient_id("SYNTHPAT001")
+
+
+# -- review folder-plik-poprawki: no write access is found before the run, not after every file is saved -------------
+
+NO_POSIX_RIGHTS = os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0)
+
+
+@pytest.mark.skipif(NO_POSIX_RIGHTS, reason="POSIX permissions")
+@pytest.mark.parametrize("mode", [0o555, 0o000], ids=oct)  # read only; no rights at all
+@pytest.mark.parametrize("locked_arg, with_key", [("maps", True), ("maps", False), ("out", True), ("keys", False)])
+def test_folder_without_write_access_refused_before_the_run(tmp_path, capsys, locked_arg, with_key, mode):
+    inp, key, locked = make_tree(tmp_path), tmp_path / "keys" / "key.txt", tmp_path / locked_arg
+    key.parent.mkdir()
+    if with_key:
+        key.write_text("ab" * 32 + "\n", encoding="ascii")
+    locked.mkdir(exist_ok=True)
+    before = tree_state(tmp_path)
+    locked.chmod(mode)
+    try:
+        code = main([str(inp), str(tmp_path / "out"), "-m", str(tmp_path / "maps"), "--key-file", str(key)])
+    finally:
+        locked.chmod(0o700)
+    err = capsys.readouterr().err
+    assert code == 2 and err.startswith("ERROR: ") and len(err.splitlines()) == 1
+    assert str(locked) in err
+    assert tree_state(tmp_path) == before
+
+
+def test_write_test_failure_is_a_usage_error(tmp_path, monkeypatch):
+    # the same on every system: creating a file in the mapping folder fails
+    inp, out, maps = make_tree(tmp_path), tmp_path / "out", tmp_path / "maps"
+    maps.mkdir()
+    (maps / KEY_FILE_NAME).write_text("ab" * 32 + "\n", encoding="ascii")
+    before, real_open = tree_state(tmp_path), os.open
+
+    def os_open(path, *a, **kw):
+        if Path(path).parent == maps.resolve():
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **kw)
+
+    monkeypatch.setattr(os, "open", os_open)
+    with pytest.raises(UsageError):
+        quiet(inp, out, maps, RESEARCH)
+    assert tree_state(tmp_path) == before
+
+
+def test_unreadable_output_folder_is_a_usage_error(tmp_path, monkeypatch):
+    # the same on every system: listing the existing output folder fails
+    inp, out = make_tree(tmp_path), tmp_path / "out"
+    out.mkdir()
+    before, real_iterdir = tree_state(tmp_path), Path.iterdir
+
+    def iterdir(self):
+        if self == out.resolve():
+            raise PermissionError(13, "Permission denied")
+        return real_iterdir(self)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "iterdir", iterdir)
+        with pytest.raises(UsageError):
+            quiet(inp, out, tmp_path / "maps", RESEARCH)
+    assert tree_state(tmp_path) == before
+
+
+@pytest.mark.parametrize("locked_arg", ["out", "maps", "keys"])
+def test_folder_without_delete_right_still_works(tmp_path, monkeypatch, locked_arg):
+    # e.g. NTFS "Write" without "Modify": the program itself never deletes anything, so the run must go on
+    inp, locked, messages = make_tree(tmp_path), (tmp_path / locked_arg).resolve(), []
+    locked.mkdir()
+    deny_delete(monkeypatch, locked)
+    summary = run(inp, tmp_path / "out", tmp_path / "maps", RESEARCH, key_file=tmp_path / "keys" / "key.txt",
+                  log=messages.append)
+    assert summary.saved == 4 and summary.mapping_file.exists()
+    left = [p for p in locked.iterdir() if p.name.startswith("_write_test_")]
+    assert len(left) == 1 and left[0].stat().st_size == 0
+    assert any(str(left[0]) in m for m in messages)  # the user is told which file to remove
+
+
+def deny_delete(monkeypatch, folder: Path) -> None:
+    real_unlink = Path.unlink
+
+    def unlink(self, *a, **kw):
+        if self.parent == folder:
+            raise PermissionError(13, "Permission denied")
+        return real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+def test_default_key_place_is_write_tested_once(tmp_path, monkeypatch):
+    inp, maps = make_tree(tmp_path), (tmp_path / "maps").resolve()
+    maps.mkdir()
+    deny_delete(monkeypatch, maps)
+    assert main([str(inp), str(tmp_path / "out"), "-m", str(maps)]) == 0
+    assert len([p for p in maps.iterdir() if p.name.startswith("_write_test_")]) == 1
+
+
+@pytest.mark.parametrize("locked_arg", ["maps", "keys"])
+def test_refusal_leaves_no_write_test_file_in_the_output_folder(tmp_path, monkeypatch, locked_arg):
+    # a file left there would make the corrected second run fail with "output folder must be new or empty"
+    inp, out, locked = make_tree(tmp_path), (tmp_path / "out").resolve(), (tmp_path / locked_arg).resolve()
+    out.mkdir()
+    locked.mkdir()
+    deny_delete(monkeypatch, out)
+    real_open = os.open
+
+    def os_open(path, *a, **kw):
+        if Path(path).parent == locked:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *a, **kw)
+
+    args = [str(inp), str(out), "-m", str(tmp_path / "maps"), "--key-file", str(tmp_path / "keys" / "key.txt")]
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", os_open)
+        assert main(args) == 2
+    assert not any(out.iterdir())
+    assert main(args) == 0  # rights fixed, same command
+
+
+@pytest.mark.parametrize("out_arg, maps_arg, key_arg", [
+    ("out", "in/maps", "key.txt"),
+    ("out", "in", "key.txt"),
+    ("out", "maps", "in/key.txt"),
+    ("in/out", "maps", "key.txt"),
+])
+def test_write_test_never_touches_the_input_folder(tmp_path, monkeypatch, out_arg, maps_arg, key_arg):
+    inp = make_tree(tmp_path)
+    for folder in (out_arg, maps_arg):
+        (tmp_path / folder).mkdir(exist_ok=True)
+    opened, real_open = [], os.open
+    monkeypatch.setattr(os, "open", lambda path, *a, **kw: opened.append(Path(path)) or real_open(path, *a, **kw))
+    with pytest.raises(UsageError):
+        quiet(inp, tmp_path / out_arg, tmp_path / maps_arg, RESEARCH, key_file=tmp_path / key_arg)
+    assert not [p for p in opened if p.name.startswith("_write_test_")]  # refused before any write test
+
+
+def test_write_test_leaves_no_file(tmp_path):
+    inp, out, maps, keys = make_tree(tmp_path), tmp_path / "out", tmp_path / "maps", tmp_path / "keys"
+    for folder in (out, maps, keys):
+        folder.mkdir()
+    summary = quiet(inp, out, maps, RESEARCH, key_file=keys / "key.txt")
+    assert [p.name for p in keys.iterdir()] == ["key.txt"]
+    assert all("_CONFIDENTIAL_" in p.name for p in maps.iterdir())
+    assert len(output_files(out)) == summary.saved == 4
+
+
+@pytest.mark.skipif(NO_POSIX_RIGHTS, reason="POSIX permissions")
+def test_existing_key_in_read_only_folder_still_works(tmp_path):
+    inp, key = make_tree(tmp_path), tmp_path / "keys" / "key.txt"
+    key.parent.mkdir()
+    key.write_text("ab" * 32 + "\n", encoding="ascii")
+    key.parent.chmod(0o555)
+    try:
+        code = main([str(inp), str(tmp_path / "out"), "-m", str(tmp_path / "maps"), "--key-file", str(key)])
+    finally:
+        key.parent.chmod(0o700)
+    assert code == 0 and len(output_files(tmp_path / "out")) == 4
